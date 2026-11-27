@@ -14,7 +14,7 @@ export interface RegionCity {
 export interface RegionData {
   id: string;
   name: string;
-  scope: "domestic";
+  scope: "domestic" | "international";
   cities: RegionCity[];
 }
 
