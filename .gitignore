@@ -33,3 +33,11 @@ yarn-error.log*
 Thumbs.db
 .vscode/
 .idea/
+
+# Runtime caches
+backend/data/osrm_cache/
+backend/data/user_interactions/
+backend/data/replan_events/
+backend/data/replan_proposals/
+backend/data/copilot_messages/
+.pytest_cache/

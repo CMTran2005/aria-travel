@@ -6,7 +6,7 @@ import { supabase } from "@/lib/supabase";
 import { fetchPOIs, updatePOILocation } from "@/lib/api";
 import { User } from "@supabase/supabase-js";
 import dynamic from "next/dynamic";
-import { Star, Clock, MapPin, Compass, Search, Info, Tag, SlidersHorizontal, Layers, ChevronLeft, ChevronRight, X as XIcon } from "lucide-react";
+import { BarChart3, Star, Clock, MapPin, Compass, Search, Info, Tag, SlidersHorizontal, Layers, ChevronLeft, ChevronRight, X as XIcon } from "lucide-react";
 import PoiDetailModal from "@/components/poi/PoiDetailModal";
 import { POI } from "@/components/map/MapView";
 import CustomSelect, { CustomSelectGroup } from "@/components/ui/CustomSelect";
@@ -206,6 +206,14 @@ export default function HomePage() {
 
         <div className="flex items-center gap-3">
           <HeaderSettings />
+
+          <Link
+            href="/benchmark"
+            className="hidden sm:flex items-center gap-1.5 text-xs font-bold px-3 py-2 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-xl border border-slate-200 dark:border-slate-700 transition shrink-0"
+          >
+            <BarChart3 className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
+            <span>{t("Thực nghiệm", "Benchmark")}</span>
+          </Link>
 
           <Link
             href="/plan"

@@ -1,3 +1,5 @@
+import { isSupabaseConfigured } from "@/lib/supabase";
+
 export interface SavedTrip {
   id: string;
   title: string;
@@ -55,7 +57,6 @@ export function saveTripToHistory(trip: {
     }
 
     const existing = getSavedTrips();
-    // Filter out if already exists, then prepend to top
     const filtered = existing.filter((t) => t.id !== trip.id);
     const newEntry: SavedTrip = {
       id: trip.id,
@@ -64,10 +65,8 @@ export function saveTripToHistory(trip: {
       num_days: trip.num_days || 1,
       created_at: Date.now(),
     };
-    // Keep maximum 15 most recent trips
     const updated = [newEntry, ...filtered].slice(0, 15);
     localStorage.setItem(STORAGE_KEY, JSON.stringify(updated));
-    // Dispatch custom event so all open header components sync instantly
     window.dispatchEvent(new Event("aria_trips_updated"));
     return updated;
   } catch {
@@ -75,15 +74,33 @@ export function saveTripToHistory(trip: {
   }
 }
 
+function inferNumDays(tripRow: any): number {
+  const prefDays = Number(tripRow?.preferences?.num_days);
+  if (Number.isFinite(prefDays) && prefDays >= 1) {
+    return Math.min(7, Math.round(prefDays));
+  }
+  if (tripRow?.start_date && tripRow?.end_date) {
+    const start = new Date(tripRow.start_date).getTime();
+    const end = new Date(tripRow.end_date).getTime();
+    if (!Number.isNaN(start) && !Number.isNaN(end) && end >= start) {
+      return Math.max(1, Math.min(7, Math.round((end - start) / 86400000) + 1));
+    }
+  }
+  return 2;
+}
+
 /**
- * Fetch trips owned by the user from Supabase and merge with local history
+ * Fetch trips owned by the user from Supabase and merge with local history.
+ * Uses valid `trips` table columns (no non-existent `days` column).
  */
 export async function syncCloudTrips(supabaseClient: any, userId: string): Promise<SavedTrip[]> {
-  if (typeof window === "undefined" || !userId || !supabaseClient) return getSavedTrips();
+  if (typeof window === "undefined" || !userId || !supabaseClient || !isSupabaseConfigured) {
+    return getSavedTrips();
+  }
   try {
     const { data, error } = await supabaseClient
       .from("trips")
-      .select("id, title, city, days, created_at")
+      .select("id, title, city, start_date, end_date, preferences, created_at")
       .eq("user_id", userId)
       .order("created_at", { ascending: false })
       .limit(15);
@@ -95,11 +112,10 @@ export async function syncCloudTrips(supabaseClient: any, userId: string): Promi
       id: t.id,
       title: t.title || `Chuyến đi ${t.city || "Việt Nam"}`,
       city: t.city || "Việt Nam",
-      num_days: Array.isArray(t.days) ? t.days.length : 1,
+      num_days: inferNumDays(t),
       created_at: t.created_at ? new Date(t.created_at).getTime() : Date.now(),
     }));
 
-    // Merge: prioritize cloud trips, append unique local trips
     const combinedMap = new Map<string, SavedTrip>();
     cloudTrips.forEach((t) => combinedMap.set(t.id, t));
     localTrips.forEach((t) => {
@@ -115,7 +131,6 @@ export async function syncCloudTrips(supabaseClient: any, userId: string): Promi
   }
 }
 
-
 export function removeTripFromHistory(id: string): SavedTrip[] {
   if (typeof window === "undefined") return [];
   try {
@@ -128,5 +143,3 @@ export function removeTripFromHistory(id: string): SavedTrip[] {
     return [];
   }
 }
-
-
