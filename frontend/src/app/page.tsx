@@ -6,7 +6,7 @@ import { supabase } from "@/lib/supabase";
 import { fetchPOIs, updatePOILocation } from "@/lib/api";
 import { User } from "@supabase/supabase-js";
 import dynamic from "next/dynamic";
-import { BarChart3, Star, Clock, MapPin, Compass, Search, Info, Tag, SlidersHorizontal, Layers, ChevronLeft, ChevronRight, Globe, X as XIcon } from "lucide-react";
+import { BarChart3, Star, Clock, MapPin, Compass, Search, Info, Tag, ChevronLeft, ChevronRight, Globe, CheckCircle2, AlertCircle, X as XIcon } from "lucide-react";
 import PoiDetailModal from "@/components/poi/PoiDetailModal";
 import { POI } from "@/components/map/MapView";
 import CustomSelect, { CustomSelectGroup, CustomSelectOption } from "@/components/ui/CustomSelect";
@@ -96,6 +96,8 @@ export default function HomePage() {
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedTag, setSelectedTag] = useState<string>("all");
   const [detailModalPoi, setDetailModalPoi] = useState<POI | null>(null);
+  const [coordToast, setCoordToast] = useState<{ type: "success" | "error"; message: string } | null>(null);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Ref for horizontal mouse wheel scrolling on tags container
   const tagScrollRef = useRef<HTMLDivElement>(null);
@@ -229,16 +231,54 @@ export default function HomePage() {
     loadPOIs(selectedCity, cat);
   };
 
+  const showCoordToast = (type: "success" | "error", message: string) => {
+    setCoordToast({ type, message });
+    if (toastTimerRef.current) {
+      clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = setTimeout(() => {
+      setCoordToast(null);
+    }, type === "success" ? 4000 : 5500);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) {
+        clearTimeout(toastTimerRef.current);
+      }
+    };
+  }, []);
+
   const handleUpdateCoordinates = async (poiId: number, lat: number, lng: number) => {
-    await updatePOILocation(poiId, lat, lng);
-    // Update local state smoothly
-    setPois((prev) =>
-      prev.map((item) =>
-        item.id === poiId ? { ...item, latitude: lat, longitude: lng } : item
-      )
-    );
-    if (selectedPOI && selectedPOI.id === poiId) {
-      setSelectedPOI((prev) => (prev ? { ...prev, latitude: lat, longitude: lng } : null));
+    const targetPoi = pois.find((item) => item.id === poiId);
+    try {
+      await updatePOILocation(poiId, lat, lng, {
+        dataSource: targetPoi?._data_source,
+        expectedName: targetPoi?.name,
+      });
+      // Update local state smoothly
+      setPois((prev) =>
+        prev.map((item) =>
+          item.id === poiId ? { ...item, latitude: lat, longitude: lng } : item
+        )
+      );
+      if (selectedPOI && selectedPOI.id === poiId) {
+        setSelectedPOI((prev) => (prev ? { ...prev, latitude: lat, longitude: lng } : null));
+      }
+      showCoordToast(
+        "success",
+        t(
+          `Đã lưu tọa độ mới cho "${targetPoi?.name || `POI #${poiId}`}".`,
+          `Saved new coordinates for "${targetPoi?.name || `POI #${poiId}`}".`
+        )
+      );
+    } catch (err) {
+      const message =
+        err instanceof Error && err.message
+          ? err.message
+          : t("Không thể lưu tọa độ mới lên máy chủ.", "Failed to save coordinates to server.");
+      showCoordToast("error", message);
+      throw err;
     }
   };
 
@@ -610,6 +650,31 @@ export default function HomePage() {
         onClose={() => setDetailModalPoi(null)}
         onSelectTag={(tag) => setSelectedTag(tag)}
       />
+
+      {/* Coordinate Save Toast */}
+      {coordToast && (
+        <div
+          role="status"
+          className={`fixed bottom-5 right-5 z-[1100] max-w-md flex items-center gap-2.5 px-4 py-3 rounded-2xl shadow-xl text-xs font-semibold text-white transition ${
+            coordToast.type === "success" ? "bg-emerald-600" : "bg-rose-600"
+          }`}
+        >
+          {coordToast.type === "success" ? (
+            <CheckCircle2 className="w-4 h-4 shrink-0" />
+          ) : (
+            <AlertCircle className="w-4 h-4 shrink-0" />
+          )}
+          <span className="leading-snug">{coordToast.message}</span>
+          <button
+            type="button"
+            onClick={() => setCoordToast(null)}
+            className="ml-1 p-0.5 rounded-md hover:bg-white/20 transition shrink-0"
+            aria-label={t("Đóng thông báo", "Dismiss notification")}
+          >
+            <XIcon className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
 
       {/* Footer */}
       <footer className="text-center py-4 text-xs text-slate-400 dark:text-slate-500 border-t border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">

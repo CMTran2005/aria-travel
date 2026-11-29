@@ -7,7 +7,11 @@ from pydantic import BaseModel, Field
 
 from app.core.geo import parse_wkb_point
 from app.core.supabase import get_supabase_client
-from app.data.vietnam_provinces_2025 import normalize_place_text, resolve_province
+from app.data.vietnam_provinces_2025 import (
+    get_city_query_variants,
+    normalize_place_text,
+    resolve_province,
+)
 from app.services.ai_agent import extract_user_intent
 from app.services.benchmark import benchmark_greedy_vs_ortools
 from app.services.fallback_store import (
@@ -166,6 +170,220 @@ class PlanTripResponse(BaseModel):
     hypervolume: float = 0.0
 
 
+_TRIP_V2_ONLY_COLUMNS = (
+    "pareto_solutions",
+    "selected_solution_id",
+    "objective_weights",
+    "objective_metrics",
+)
+_ITEM_V1_COLUMNS = (
+    "status",
+    "planned_start",
+    "planned_end",
+    "visit_order",
+    "travel_time_to_prev_minutes",
+)
+
+
+def _merge_v2_item_fields_from_cache(days: List[Dict[str, Any]], fb_cache: Dict[str, Any]) -> None:
+    """
+    Merge v2-only itinerary_item fields (`is_locked`, `actual_start`, `actual_end`,
+    `travel_distance_meters`, `ai_score`, `ai_reason`) from local fallback cache
+    when reading a trip persisted on Supabase v1 schema.
+    """
+    fb_by_id: Dict[int, Dict[str, Any]] = {}
+    fb_by_day_poi: Dict[tuple, Dict[str, Any]] = {}
+    for fday in fb_cache.get("days", []):
+        for fit in fday.get("items", []):
+            if fit.get("id") is not None:
+                try:
+                    fb_by_id[int(fit["id"])] = fit
+                except (TypeError, ValueError):
+                    pass
+            fb_by_day_poi[(fday.get("day_number"), fit.get("poi_id"))] = fit
+
+    for day in days:
+        for it in day.get("items", []):
+            fb_match = None
+            if it.get("id") is not None:
+                try:
+                    fb_match = fb_by_id.get(int(it["id"]))
+                except (TypeError, ValueError):
+                    fb_match = None
+            if fb_match is None:
+                fb_match = fb_by_day_poi.get((day.get("day_number"), it.get("poi_id")))
+            if not fb_match:
+                continue
+            if not it.get("is_locked") and fb_match.get("is_locked"):
+                it["is_locked"] = True
+            if not it.get("actual_start") and fb_match.get("actual_start"):
+                it["actual_start"] = fb_match["actual_start"]
+            if not it.get("actual_end") and fb_match.get("actual_end"):
+                it["actual_end"] = fb_match["actual_end"]
+            if not it.get("travel_distance_meters") and fb_match.get("travel_distance_meters"):
+                it["travel_distance_meters"] = fb_match["travel_distance_meters"]
+            if it.get("ai_score") is None and fb_match.get("ai_score") is not None:
+                it["ai_score"] = fb_match["ai_score"]
+            if not it.get("ai_reason") and fb_match.get("ai_reason"):
+                it["ai_reason"] = fb_match["ai_reason"]
+
+
+def _is_valid_uuid(val: Optional[str]) -> bool:
+    if not val:
+        return False
+    try:
+        uuid.UUID(str(val))
+        return True
+    except (ValueError, TypeError):
+        return False
+
+
+def _is_missing_column_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return (
+        "42703" in msg
+        or "pgrst204" in msg
+        or ("column" in msg and ("does not exist" in msg or "schema cache" in msg))
+    )
+
+
+def _is_fk_or_profile_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return "23503" in msg or "foreign key" in msg or "profiles" in msg
+
+
+def _all_itinerary_pois_from_supabase(days: List[Dict[str, Any]]) -> bool:
+    """
+    Return True only when there is at least one scheduled item AND every item's POI
+    originates from Supabase (`_data_source == 'supabase'`), preventing `poi_id`
+    drift or empty trips when running on local fallback POIs.
+    """
+    has_items = False
+    for day in days:
+        for it in day.get("items", []):
+            has_items = True
+            poi = it.get("poi")
+            if not isinstance(poi, dict) or poi.get("_data_source") != "supabase":
+                return False
+    return has_items
+
+
+def _has_local_only_pois(days: List[Dict[str, Any]]) -> bool:
+    for day in days:
+        for it in day.get("items", []):
+            poi = it.get("poi")
+            if isinstance(poi, dict) and poi.get("_data_source") == "local":
+                return True
+    return False
+
+
+def _resolve_safe_db_user_id(client: Any, user_id: Optional[str]) -> Optional[str]:
+    """
+    Validate UUID syntax and verify existence in `profiles` before assigning
+    `trips.user_id` so v1/v2 Supabase instances without a matching profile row
+    never fail with a foreign-key violation.
+    """
+    if not _is_valid_uuid(user_id):
+        return None
+    uid_str = str(user_id).strip()
+    if client is None:
+        return None
+    try:
+        prof = client.table("profiles").select("id").eq("id", uid_str).limit(1).execute()
+        if prof.data:
+            return uid_str
+    except Exception as exc:
+        print(f"[Trips] Could not verify profiles row for user_id '{uid_str}': {exc}")
+    return None
+
+
+def _insert_trip_compat(client: Any, full_record: Dict[str, Any]) -> tuple[Optional[str], bool]:
+    """
+    Insert a trip into Supabase supporting both v2 and v1 `trips` schemas.
+    Returns `(trip_id, used_v1_schema)`.
+    """
+    try:
+        created = client.table("trips").insert(full_record).execute()
+        if created.data:
+            return str(created.data[0]["id"]), False
+        return None, False
+    except Exception as exc:
+        if _is_missing_column_error(exc):
+            v1_record = {k: v for k, v in full_record.items() if k not in _TRIP_V2_ONLY_COLUMNS}
+            try:
+                created = client.table("trips").insert(v1_record).execute()
+                if created.data:
+                    return str(created.data[0]["id"]), True
+                return None, True
+            except Exception as exc_v1:
+                if _is_fk_or_profile_error(exc_v1) and "user_id" in v1_record:
+                    v1_anon = {k: v for k, v in v1_record.items() if k != "user_id"}
+                    created = client.table("trips").insert(v1_anon).execute()
+                    if created.data:
+                        return str(created.data[0]["id"]), True
+                raise
+        if _is_fk_or_profile_error(exc) and "user_id" in full_record:
+            anon_record = {k: v for k, v in full_record.items() if k != "user_id"}
+            return _insert_trip_compat(client, anon_record)
+        raise
+
+
+def _update_trip_compat(client: Any, trip_id: str, updates: Dict[str, Any]) -> bool:
+    """Update `trips` with automatic fallback to v1 core columns on missing v2 column errors."""
+    try:
+        client.table("trips").update(updates).eq("id", trip_id).execute()
+        return False
+    except Exception as exc:
+        if _is_missing_column_error(exc):
+            v1_updates = {k: v for k, v in updates.items() if k not in _TRIP_V2_ONLY_COLUMNS}
+            if v1_updates:
+                client.table("trips").update(v1_updates).eq("id", trip_id).execute()
+            return True
+        raise
+
+
+def _insert_itinerary_items_compat(client: Any, day_id: Any, items: List[Dict[str, Any]]) -> Any:
+    """Insert `itinerary_items` using v2 columns with seamless fallback to v1 schema."""
+    if not items:
+        return None
+    v2_records = [
+        {
+            "day_id": day_id,
+            "poi_id": it["poi_id"],
+            "visit_order": it["visit_order"],
+            "planned_start": it["planned_start"],
+            "planned_end": it["planned_end"],
+            "travel_time_to_prev_minutes": it.get("travel_time_to_prev_minutes", 0),
+            "travel_distance_meters": it.get("travel_distance_meters", 0),
+            "status": it.get("status", "planned"),
+            "is_locked": bool(it.get("is_locked", False)),
+            "actual_start": it.get("actual_start") or None,
+            "actual_end": it.get("actual_end") or None,
+            "ai_score": it.get("ai_score") or (it.get("poi") or {}).get("ai_score"),
+            "ai_reason": it.get("ai_reason") or (it.get("poi") or {}).get("ai_reason"),
+        }
+        for it in items
+    ]
+    try:
+        return client.table("itinerary_items").insert(v2_records).execute()
+    except Exception as exc:
+        if _is_missing_column_error(exc):
+            v1_records = [
+                {
+                    "day_id": day_id,
+                    "poi_id": it["poi_id"],
+                    "visit_order": it["visit_order"],
+                    "planned_start": it["planned_start"],
+                    "planned_end": it["planned_end"],
+                    "travel_time_to_prev_minutes": it.get("travel_time_to_prev_minutes", 0),
+                    "status": it.get("status", "planned"),
+                }
+                for it in items
+            ]
+            return client.table("itinerary_items").insert(v1_records).execute()
+        raise
+
+
 def _fetch_city_pois(
     canonical_city: str,
     sub_area: Optional[str],
@@ -173,20 +391,30 @@ def _fetch_city_pois(
 ) -> List[Dict[str, Any]]:
     """
     Fetch candidate POIs strictly for `canonical_city` (NO cross-city fallback!).
-    Queries Supabase first; falls back to the 1,020-POI Vietnam dataset if DB is
-    offline or doesn't yet have rows for this province.
+    Queries Supabase first using both canonical ('TP. X') and legacy short ('X')
+    city variants; falls back to the 1,020-POI Vietnam dataset if DB is offline
+    or doesn't yet have rows for this province.
     """
     client = get_supabase_client()
     pois: List[Dict[str, Any]] = []
+    city_variants = get_city_query_variants(canonical_city)
 
-    if client is not None:
+    if client is not None and city_variants:
         try:
-            db_res = client.table("pois").select("*").eq("city", canonical_city).execute()
+            query = client.table("pois").select("*")
+            query = (
+                query.in_("city", city_variants)
+                if len(city_variants) > 1
+                else query.eq("city", city_variants[0])
+            )
+            db_res = query.execute()
             raw_pois = db_res.data or []
             for row in raw_pois:
                 lat_lon = parse_wkb_point(row.get("location"))
                 lat, lon = lat_lon if lat_lon else default_center
-                pois.append(enrich_poi_with_v2_metadata({**row, "latitude": lat, "longitude": lon}))
+                enriched = enrich_poi_with_v2_metadata({**row, "latitude": lat, "longitude": lon})
+                enriched["_data_source"] = "supabase"
+                pois.append(enriched)
         except Exception as e:
             print(f"[Trips] Supabase POI query failed for '{canonical_city}': {e}")
 
@@ -194,8 +422,8 @@ def _fetch_city_pois(
         pois = get_curated_pois_for_city(canonical_city, sub_area=sub_area)
     elif sub_area:
         norm_sub = normalize_place_text(sub_area)
-        sub_first = [p for p in pois if norm_sub in normalize_place_text(p.get("sub_area", ""))]
-        others = [p for p in pois if norm_sub not in normalize_place_text(p.get("sub_area", ""))]
+        sub_first = [p for p in pois if norm_sub in normalize_place_text(p.get("sub_area") or "")]
+        others = [p for p in pois if norm_sub not in normalize_place_text(p.get("sub_area") or "")]
         pois = sub_first + others
 
     return pois
@@ -412,7 +640,9 @@ def plan_trip_with_ai_and_optimizer(payload: PlanTripRequest):
 
     client = get_supabase_client()
     saved_to_db = False
-    if client is not None:
+    can_persist_to_db = client is not None and _all_itinerary_pois_from_supabase(scheduled_days)
+    if can_persist_to_db:
+        created_db_trip_id: Optional[str] = None
         try:
             trip_record: Dict[str, Any] = {
                 "title": trip_title,
@@ -425,43 +655,38 @@ def plan_trip_with_ai_and_optimizer(payload: PlanTripRequest):
                 "objective_metrics": objective_metrics,
                 "status": "planned",
             }
-            if payload.user_id:
-                trip_record["user_id"] = payload.user_id
+            safe_uid = _resolve_safe_db_user_id(client, payload.user_id)
+            if safe_uid:
+                trip_record["user_id"] = safe_uid
 
-            created_trip = client.table("trips").insert(trip_record).execute()
-            if created_trip.data:
-                trip_id = str(created_trip.data[0]["id"])
+            created_db_trip_id, _used_v1_schema = _insert_trip_compat(client, trip_record)
+            if created_db_trip_id:
+                trip_id = created_db_trip_id
                 for day in scheduled_days:
                     created_day = client.table("itinerary_days").insert(
                         {"trip_id": trip_id, "day_number": day["day_number"]}
                     ).execute()
-                    if created_day.data:
-                        day_id = created_day.data[0]["id"]
-                        day["id"] = day_id
-                        items_to_insert = [
-                            {
-                                "day_id": day_id,
-                                "poi_id": it["poi_id"],
-                                "visit_order": it["visit_order"],
-                                "planned_start": it["planned_start"],
-                                "planned_end": it["planned_end"],
-                                "travel_time_to_prev_minutes": it.get("travel_time_to_prev_minutes", 0),
-                                "travel_distance_meters": it.get("travel_distance_meters", 0),
-                                "status": it.get("status", "planned"),
-                                "is_locked": it.get("is_locked", False),
-                                "ai_score": it.get("ai_score") or (it.get("poi") or {}).get("ai_score"),
-                                "ai_reason": it.get("ai_reason") or (it.get("poi") or {}).get("ai_reason"),
-                            }
-                            for it in day.get("items", [])
-                        ]
-                        if items_to_insert:
-                            inserted_items = client.table("itinerary_items").insert(items_to_insert).execute()
-                            if inserted_items.data:
-                                for orig, db_it in zip(day["items"], inserted_items.data):
-                                    orig["id"] = db_it["id"]
+                    if not created_day.data:
+                        raise RuntimeError(f"Failed to create itinerary_day #{day['day_number']} for trip {trip_id}")
+                    day_id = created_day.data[0]["id"]
+                    day["id"] = day_id
+                    if day.get("items"):
+                        inserted_items = _insert_itinerary_items_compat(client, day_id, day["items"])
+                        if inserted_items and inserted_items.data:
+                            for orig, db_it in zip(day["items"], inserted_items.data):
+                                orig["id"] = db_it["id"]
                 saved_to_db = True
         except Exception as e:
             print(f"[Trips] Could not save itinerary to Supabase, persisting locally: {e}")
+            if created_db_trip_id:
+                try:
+                    client.table("trips").delete().eq("id", created_db_trip_id).execute()
+                except Exception as cleanup_err:
+                    print(f"[Trips] Failed to clean up orphan trip {created_db_trip_id}: {cleanup_err}")
+            trip_id = None
+            saved_to_db = False
+    elif client is not None:
+        print(f"[Trips] Skipping Supabase write for '{target_city}' because itinerary uses local fallback POIs.")
 
     if not trip_id:
         trip_id = str(uuid.uuid4())
@@ -572,6 +797,7 @@ def get_trip_detail(trip_id: str):
                         lat, lon = lat_lon if lat_lon else default_center
                         poi_data["latitude"] = lat
                         poi_data["longitude"] = lon
+                        poi_data["_data_source"] = "supabase"
                         items.append(
                             {
                                 "id": row["id"],
@@ -593,8 +819,24 @@ def get_trip_detail(trip_id: str):
                     day["items"] = items
                     day["route_geometry"] = _recompute_route_geometry(items)
 
+                # Merge v2 metadata from local cache when Supabase runs on v1 schema
+                fb_cache = get_fallback_trip(trip_id)
+                if fb_cache:
+                    for v2_key in (
+                        "sub_area",
+                        "pareto_solutions",
+                        "selected_solution_id",
+                        "objective_weights",
+                        "objective_metrics",
+                        "hypervolume",
+                    ):
+                        if not trip.get(v2_key) and fb_cache.get(v2_key) is not None:
+                            trip[v2_key] = fb_cache[v2_key]
+
+                    _merge_v2_item_fields_from_cache(days, fb_cache)
+
                 trip["days"] = days
-                if "hypervolume" not in trip:
+                if "hypervolume" not in trip or trip["hypervolume"] is None:
                     metrics_blob = trip.get("objective_metrics") or {}
                     trip["hypervolume"] = float(metrics_blob.get("hypervolume", 0.0)) if isinstance(metrics_blob, dict) else 0.0
                 return trip
@@ -727,18 +969,20 @@ def select_pareto_solution_for_trip(trip_id: str, payload: SelectParetoRequest):
     updated_at = datetime.now(timezone.utc).isoformat()
     db_updated = False
 
-    if client is not None and db_trip is not None:
+    if client is not None and db_trip is not None and not _has_local_only_pois(updated_days):
         try:
-            # Update trip metadata
-            client.table("trips").update(
+            # Update trip metadata (v2 columns with automatic v1 schema fallback)
+            _update_trip_compat(
+                client,
+                trip_id,
                 {
                     "selected_solution_id": selected_id,
                     "objective_weights": updated_weights,
                     "objective_metrics": updated_metrics,
                     "pareto_solutions": pareto_solutions,
                     "updated_at": updated_at,
-                }
-            ).eq("id", trip_id).execute()
+                },
+            )
 
             # Replace itinerary_days & itinerary_items
             existing_days_res = client.table("itinerary_days").select("id, day_number").eq("trip_id", trip_id).execute()
@@ -759,41 +1003,26 @@ def select_pareto_solution_for_trip(trip_id: str, payload: SelectParetoRequest):
                 day["id"] = day_id
                 if day_id:
                     client.table("itinerary_items").delete().eq("day_id", day_id).execute()
-                    recs = [
-                        {
-                            "day_id": day_id,
-                            "poi_id": it["poi_id"],
-                            "visit_order": it["visit_order"],
-                            "planned_start": it["planned_start"],
-                            "planned_end": it["planned_end"],
-                            "travel_time_to_prev_minutes": it.get("travel_time_to_prev_minutes", 0),
-                            "travel_distance_meters": it.get("travel_distance_meters", 0),
-                            "status": it.get("status", "planned"),
-                            "is_locked": bool(it.get("is_locked", False)),
-                            "ai_score": it.get("ai_score") or (it.get("poi") or {}).get("ai_score"),
-                            "ai_reason": it.get("ai_reason") or (it.get("poi") or {}).get("ai_reason"),
-                        }
-                        for it in day["items"]
-                    ]
-                    if recs:
-                        ins = client.table("itinerary_items").insert(recs).execute()
-                        if ins.data:
+                    if day["items"]:
+                        ins = _insert_itinerary_items_compat(client, day_id, day["items"])
+                        if ins and ins.data:
                             for orig, db_row in zip(day["items"], ins.data):
                                 orig["id"] = db_row["id"]
             db_updated = True
         except Exception as e:
             print(f"[Trips] Failed to persist select-pareto to Supabase for {trip_id}: {e}")
 
-    # Persist to fallback local store
-    if fallback_trip is not None:
-        fallback_trip["days"] = updated_days
-        fallback_trip["pareto_solutions"] = pareto_solutions
-        fallback_trip["selected_solution_id"] = selected_id
-        fallback_trip["objective_weights"] = updated_weights
-        fallback_trip["objective_metrics"] = updated_metrics
-        fallback_trip["hypervolume"] = hypervolume
-        fallback_trip["updated_at"] = updated_at
-        save_fallback_trip(trip_id, fallback_trip)
+    # Persist to fallback local store (also serves as v2 cache for v1 Supabase trips)
+    cache_trip = dict(fallback_trip) if fallback_trip is not None else dict(source_trip)
+    cache_trip["id"] = trip_id
+    cache_trip["days"] = updated_days
+    cache_trip["pareto_solutions"] = pareto_solutions
+    cache_trip["selected_solution_id"] = selected_id
+    cache_trip["objective_weights"] = updated_weights
+    cache_trip["objective_metrics"] = updated_metrics
+    cache_trip["hypervolume"] = hypervolume
+    cache_trip["updated_at"] = updated_at
+    save_fallback_trip(trip_id, cache_trip)
 
     return {
         "status": "success",
@@ -830,13 +1059,37 @@ def update_trip_days(trip_id: str, payload: UpdateTripDaysRequest):
     if not db_trip_exists and not fallback_trip:
         raise HTTPException(status_code=404, detail="Không tìm thấy chuyến đi để cập nhật.")
 
-    # Build POI lookup from existing fallback trip so slim PUT payloads never wipe out poi metadata
+    # Build POI lookup from existing fallback trip (and Supabase DB when trip lives in DB)
+    # so slim PUT payloads never wipe out poi metadata or wrongly tag Supabase POIs as local.
     existing_poi_by_id: Dict[int, Dict[str, Any]] = {}
     if fallback_trip:
         for old_day in fallback_trip.get("days", []):
             for old_it in old_day.get("items", []):
                 if old_it.get("poi_id") is not None and isinstance(old_it.get("poi"), dict):
                     existing_poi_by_id[int(old_it["poi_id"])] = old_it["poi"]
+
+    if client is not None and db_trip_exists:
+        missing_pids = sorted(
+            {
+                int(it.poi_id)
+                for day in payload.days
+                for it in day.items
+                if not it.poi and int(it.poi_id) not in existing_poi_by_id
+            }
+        )
+        if missing_pids:
+            try:
+                db_poi_res = client.table("pois").select("*").in_("id", missing_pids).execute()
+                for row in db_poi_res.data or []:
+                    if row.get("id") is None:
+                        continue
+                    lat_lon = parse_wkb_point(row.get("location")) if row.get("location") else None
+                    lat, lon = lat_lon if lat_lon else (16.0544, 108.2022)
+                    enriched_p = enrich_poi_with_v2_metadata({**row, "latitude": lat, "longitude": lon})
+                    enriched_p["_data_source"] = "supabase"
+                    existing_poi_by_id[int(row["id"])] = enriched_p
+            except Exception as exc:
+                print(f"[Trips] Could not hydrate POIs from Supabase in PUT /days for {trip_id}: {exc}")
 
     used_item_ids = {
         int(it.id)
@@ -860,10 +1113,12 @@ def update_trip_days(trip_id: str, payload: UpdateTripDaysRequest):
             if isinstance(item_dict.get("actual_end"), str) and not item_dict["actual_end"].strip():
                 item_dict["actual_end"] = None
 
-            # Hydrate missing `poi` blob from existing trip or standardized 1,020-POI dataset
+            # Hydrate missing `poi` blob from DB/existing trip first, falling back to local dataset only for local trips
             if not item_dict.get("poi"):
                 pid = int(item_dict["poi_id"])
-                hydrated = existing_poi_by_id.get(pid) or get_local_poi_by_id(pid)
+                hydrated = existing_poi_by_id.get(pid)
+                if hydrated is None and not db_trip_exists:
+                    hydrated = get_local_poi_by_id(pid)
                 if hydrated:
                     item_dict["poi"] = dict(hydrated)
 
@@ -890,7 +1145,7 @@ def update_trip_days(trip_id: str, payload: UpdateTripDaysRequest):
 
     db_updated = False
     updated_at = datetime.now(timezone.utc).isoformat()
-    if client is not None and db_trip_exists:
+    if client is not None and db_trip_exists and not _has_local_only_pois(serialized_days):
         try:
             existing_days_res = client.table("itinerary_days").select("id, day_number").eq("trip_id", trip_id).execute()
             existing_day_map = {d["day_number"]: d["id"] for d in (existing_days_res.data or [])}
@@ -915,27 +1170,9 @@ def update_trip_days(trip_id: str, payload: UpdateTripDaysRequest):
 
                 if day_id:
                     client.table("itinerary_items").delete().eq("day_id", day_id).execute()
-                    records = [
-                        {
-                            "day_id": day_id,
-                            "poi_id": it["poi_id"],
-                            "visit_order": it["visit_order"],
-                            "planned_start": it["planned_start"],
-                            "planned_end": it["planned_end"],
-                            "travel_time_to_prev_minutes": it.get("travel_time_to_prev_minutes", 0),
-                            "travel_distance_meters": it.get("travel_distance_meters", 0),
-                            "status": it.get("status", "planned"),
-                            "is_locked": bool(it.get("is_locked", False)),
-                            "actual_start": it.get("actual_start") or None,
-                            "actual_end": it.get("actual_end") or None,
-                            "ai_score": it.get("ai_score") or (it.get("poi") or {}).get("ai_score"),
-                            "ai_reason": it.get("ai_reason") or (it.get("poi") or {}).get("ai_reason"),
-                        }
-                        for it in day["items"]
-                    ]
-                    if records:
-                        ins = client.table("itinerary_items").insert(records).execute()
-                        if ins.data:
+                    if day["items"]:
+                        ins = _insert_itinerary_items_compat(client, day_id, day["items"])
+                        if ins and ins.data:
                             for orig, db_row in zip(day["items"], ins.data):
                                 orig["id"] = db_row["id"]
 
@@ -980,8 +1217,10 @@ def patch_itinerary_item(trip_id: str, item_id: int, payload: PatchItineraryItem
 
     client = get_supabase_client()
     db_updated = False
+    db_v1_verified_row: Optional[Dict[str, Any]] = None
     updated_item: Optional[Dict[str, Any]] = None
     updated_at = datetime.now(timezone.utc).isoformat()
+    has_v2_item_updates = any(k not in _ITEM_V1_COLUMNS for k in updates)
 
     if client is not None:
         try:
@@ -989,21 +1228,63 @@ def patch_itinerary_item(trip_id: str, item_id: int, payload: PatchItineraryItem
             days_res = client.table("itinerary_days").select("id").eq("trip_id", trip_id).execute()
             day_ids = [d["id"] for d in (days_res.data or [])]
             if day_ids:
-                res = (
-                    client.table("itinerary_items")
-                    .update(updates)
-                    .eq("id", item_id)
-                    .in_("day_id", day_ids)
-                    .execute()
-                )
-                if res.data:
-                    updated_item = res.data[0]
+                try:
+                    res = (
+                        client.table("itinerary_items")
+                        .update(updates)
+                        .eq("id", item_id)
+                        .in_("day_id", day_ids)
+                        .execute()
+                    )
+                except Exception as patch_exc:
+                    if _is_missing_column_error(patch_exc):
+                        v1_updates = {k: v for k, v in updates.items() if k in _ITEM_V1_COLUMNS}
+                        if v1_updates:
+                            res = (
+                                client.table("itinerary_items")
+                                .update(v1_updates)
+                                .eq("id", item_id)
+                                .in_("day_id", day_ids)
+                                .execute()
+                            )
+                        else:
+                            # v2-only patch (e.g. is_locked / actual_start) on a v1 DB:
+                            # verify item exists in DB so we sync cleanly to local cache instead of returning 404.
+                            res = None
+                            check_res = (
+                                client.table("itinerary_items")
+                                .select("*")
+                                .eq("id", item_id)
+                                .in_("day_id", day_ids)
+                                .limit(1)
+                                .execute()
+                            )
+                            if check_res.data:
+                                db_v1_verified_row = check_res.data[0]
+                                updated_item = {**db_v1_verified_row, **updates}
+                                updated_at = _touch_trip_updated_at(client, trip_id)
+                    else:
+                        raise
+                if res and res.data:
+                    updated_item = {**res.data[0], **updates}
                     updated_at = _touch_trip_updated_at(client, trip_id)
                     db_updated = True
         except Exception as e:
             print(f"[Trips] Failed to patch item {item_id} in Supabase: {e}")
 
     fallback_trip = get_fallback_trip(trip_id)
+    # If DB runs v1 schema and no local cache exists yet for this trip, bootstrap local cache
+    # so v2-only item flags (`is_locked`, `actual_start`, `actual_end`) persist across GET reloads.
+    if fallback_trip is None and (db_updated or db_v1_verified_row is not None) and has_v2_item_updates:
+        _, loaded_trip, _, loaded_days = _load_trip_and_days(trip_id)
+        if loaded_trip and loaded_days:
+            fallback_trip = {
+                **dict(loaded_trip),
+                "id": trip_id,
+                "days": loaded_days,
+                "persisted_to_db": True,
+            }
+
     found_in_fallback = False
     if fallback_trip is not None:
         # Pass 1: strict match by item `id` (prevents poi_id collision hijacking another item)
@@ -1033,7 +1314,7 @@ def patch_itinerary_item(trip_id: str, item_id: int, payload: PatchItineraryItem
             fallback_trip["updated_at"] = updated_at
             save_fallback_trip(trip_id, fallback_trip)
 
-    if not db_updated and not found_in_fallback:
+    if not db_updated and not found_in_fallback and db_v1_verified_row is None:
         raise HTTPException(status_code=404, detail=f"Không tìm thấy điểm dừng #{item_id} trong chuyến đi.")
 
     return {
@@ -1062,6 +1343,18 @@ def _load_trip_and_days(trip_id: str):
 
     if not trip and fallback_trip:
         trip = fallback_trip
+    elif trip and fallback_trip:
+        trip = dict(trip)
+        for v2_key in (
+            "sub_area",
+            "pareto_solutions",
+            "selected_solution_id",
+            "objective_weights",
+            "objective_metrics",
+            "hypervolume",
+        ):
+            if not trip.get(v2_key) and fallback_trip.get(v2_key) is not None:
+                trip[v2_key] = fallback_trip[v2_key]
 
     if not trip:
         return client, None, None, []
@@ -1089,7 +1382,7 @@ def _load_trip_and_days(trip_id: str):
                     poi_row = enrich_poi_with_v2_metadata(item_row.get("pois") or {})
                     lat_lon = parse_wkb_point(poi_row.get("location")) if poi_row.get("location") else None
                     lat, lon = lat_lon if lat_lon else default_center
-                    poi_obj = {**poi_row, "latitude": lat, "longitude": lon}
+                    poi_obj = {**poi_row, "latitude": lat, "longitude": lon, "_data_source": "supabase"}
                     items.append(
                         {
                             "id": item_row.get("id"),
@@ -1115,21 +1408,8 @@ def _load_trip_and_days(trip_id: str):
     if not existing_days and fallback_trip:
         existing_days = fallback_trip.get("days", [])
     elif existing_days and fallback_trip:
-        # Merge local-only flags (e.g., is_locked / ai_score if DB is still on v1 schema)
-        fb_item_by_key: Dict[tuple, Dict[str, Any]] = {}
-        for fday in fallback_trip.get("days", []):
-            for fit in fday.get("items", []):
-                fb_item_by_key[(fday.get("day_number"), fit.get("poi_id"))] = fit
-        for day in existing_days:
-            for it in day.get("items", []):
-                fb_match = fb_item_by_key.get((day.get("day_number"), it.get("poi_id")))
-                if fb_match:
-                    if not it.get("is_locked") and fb_match.get("is_locked"):
-                        it["is_locked"] = True
-                    if it.get("ai_score") is None and fb_match.get("ai_score") is not None:
-                        it["ai_score"] = fb_match["ai_score"]
-                    if not it.get("ai_reason") and fb_match.get("ai_reason"):
-                        it["ai_reason"] = fb_match["ai_reason"]
+        # Merge local-only v2 item fields (is_locked, actual_start/end, travel_distance_meters, ai_score/reason)
+        _merge_v2_item_fields_from_cache(existing_days, fallback_trip)
 
     return client, trip, fallback_trip, existing_days
 
@@ -1145,72 +1425,40 @@ def _persist_itinerary_days(
     db_updated = False
     updated_at = datetime.now(timezone.utc).isoformat()
 
-    if client is not None:
+    if client is not None and not _has_local_only_pois(updated_days):
         try:
-            existing_day_map = {
-                int(d["day_number"]): d["id"]
-                for d in existing_days
-                if d.get("id") is not None and d.get("day_number") is not None
-            }
-            if not existing_day_map:
-                res_d = client.table("itinerary_days").select("id, day_number").eq("trip_id", trip_id).execute()
-                existing_day_map = {int(d["day_number"]): d["id"] for d in (res_d.data or [])}
+            trip_check = client.table("trips").select("id").eq("id", trip_id).limit(1).execute()
+            if trip_check.data:
+                existing_day_map = {
+                    int(d["day_number"]): d["id"]
+                    for d in existing_days
+                    if d.get("id") is not None and d.get("day_number") is not None
+                }
+                if not existing_day_map:
+                    res_d = client.table("itinerary_days").select("id, day_number").eq("trip_id", trip_id).execute()
+                    existing_day_map = {int(d["day_number"]): d["id"] for d in (res_d.data or [])}
 
-            for day in updated_days:
-                day_num = int(day.get("day_number") or 1)
-                day_id = day.get("id") or existing_day_map.get(day_num)
-                if not day_id:
-                    created = client.table("itinerary_days").insert(
-                        {"trip_id": trip_id, "day_number": day_num}
-                    ).execute()
-                    if created.data:
-                        day_id = created.data[0]["id"]
-                day["id"] = day_id
+                for day in updated_days:
+                    day_num = int(day.get("day_number") or 1)
+                    day_id = day.get("id") or existing_day_map.get(day_num)
+                    if not day_id:
+                        created = client.table("itinerary_days").insert(
+                            {"trip_id": trip_id, "day_number": day_num}
+                        ).execute()
+                        if created.data:
+                            day_id = created.data[0]["id"]
+                    day["id"] = day_id
 
-                if day_id:
-                    client.table("itinerary_items").delete().eq("day_id", day_id).execute()
-                    v2_records = [
-                        {
-                            "day_id": day_id,
-                            "poi_id": it["poi_id"],
-                            "visit_order": it["visit_order"],
-                            "planned_start": it["planned_start"],
-                            "planned_end": it["planned_end"],
-                            "travel_time_to_prev_minutes": it.get("travel_time_to_prev_minutes", 0),
-                            "travel_distance_meters": it.get("travel_distance_meters", 0),
-                            "status": it.get("status", "planned"),
-                            "is_locked": bool(it.get("is_locked", False)),
-                            "actual_start": it.get("actual_start") or None,
-                            "actual_end": it.get("actual_end") or None,
-                            "ai_score": it.get("ai_score") or (it.get("poi") or {}).get("ai_score"),
-                            "ai_reason": it.get("ai_reason") or (it.get("poi") or {}).get("ai_reason"),
-                        }
-                        for it in day.get("items", [])
-                    ]
-                    if v2_records:
-                        try:
-                            ins = client.table("itinerary_items").insert(v2_records).execute()
-                        except Exception:
-                            # Fallback to v1 columns if DB hasn't applied v2 migration yet
-                            v1_records = [
-                                {
-                                    "day_id": day_id,
-                                    "poi_id": it["poi_id"],
-                                    "visit_order": it["visit_order"],
-                                    "planned_start": it["planned_start"],
-                                    "planned_end": it["planned_end"],
-                                    "travel_time_to_prev_minutes": it.get("travel_time_to_prev_minutes", 0),
-                                    "status": it.get("status", "planned"),
-                                }
-                                for it in day.get("items", [])
-                            ]
-                            ins = client.table("itinerary_items").insert(v1_records).execute()
-                        if ins.data:
-                            for orig, db_row in zip(day.get("items", []), ins.data):
-                                orig["id"] = db_row["id"]
+                    if day_id:
+                        client.table("itinerary_items").delete().eq("day_id", day_id).execute()
+                        if day.get("items"):
+                            ins = _insert_itinerary_items_compat(client, day_id, day["items"])
+                            if ins and ins.data:
+                                for orig, db_row in zip(day.get("items", []), ins.data):
+                                    orig["id"] = db_row["id"]
 
-            updated_at = _touch_trip_updated_at(client, trip_id)
-            db_updated = True
+                updated_at = _touch_trip_updated_at(client, trip_id)
+                db_updated = True
         except Exception as exc:
             print(f"[Trips] Supabase persist days fallback for {trip_id}: {exc}")
             db_updated = False

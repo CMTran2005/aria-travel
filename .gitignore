@@ -40,4 +40,6 @@ backend/data/user_interactions/
 backend/data/replan_events/
 backend/data/replan_proposals/
 backend/data/copilot_messages/
+backend/data/fallback_trips/*.json
+!backend/data/fallback_trips/ffcff5ed-1c53-4b96-b513-21247dc9fd66.json
 .pytest_cache/

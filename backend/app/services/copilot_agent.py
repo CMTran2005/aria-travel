@@ -1950,7 +1950,7 @@ def apply_copilot_proposal(proposal_id: str) -> Dict[str, Any]:
     records `replanning_events` (so Undo works identically with P3), updates Pareto metadata
     if applicable, and marks the Copilot message as `applied`.
     """
-    from app.routers.trips import _persist_itinerary_days, _record_replan_event
+    from app.routers.trips import _persist_itinerary_days, _record_replan_event, _update_trip_compat
 
     proposal = get_replan_proposal(proposal_id)
     if not proposal:
@@ -1971,26 +1971,30 @@ def apply_copilot_proposal(proposal_id: str) -> Dict[str, Any]:
     if isinstance(pareto_update, dict):
         if client is not None:
             try:
-                client.table("trips").update(
+                _update_trip_compat(
+                    client,
+                    trip_id,
                     {
                         "selected_solution_id": pareto_update.get("selected_solution_id"),
                         "objective_weights": pareto_update.get("objective_weights"),
                         "pareto_solutions": pareto_update.get("pareto_solutions"),
                         "objective_metrics": pareto_update.get("objective_metrics"),
-                    }
-                ).eq("id", trip_id).execute()
+                        "updated_at": updated_at,
+                    },
+                )
             except Exception as exc:
                 print(f"[Copilot] Supabase Pareto metadata update fallback for {trip_id}: {exc}")
 
-        if fallback_trip is not None:
-            fallback_trip["selected_solution_id"] = pareto_update.get("selected_solution_id")
-            fallback_trip["objective_weights"] = pareto_update.get("objective_weights")
-            fallback_trip["pareto_solutions"] = pareto_update.get("pareto_solutions")
-            fallback_trip["objective_metrics"] = pareto_update.get("objective_metrics")
-            fallback_trip["hypervolume"] = pareto_update.get("hypervolume")
-            fallback_trip["days"] = new_days
-            fallback_trip["updated_at"] = updated_at
-            save_fallback_trip(trip_id, fallback_trip)
+        cache_trip = dict(fallback_trip) if fallback_trip is not None else dict(trip)
+        cache_trip["id"] = trip_id
+        cache_trip["selected_solution_id"] = pareto_update.get("selected_solution_id")
+        cache_trip["objective_weights"] = pareto_update.get("objective_weights")
+        cache_trip["pareto_solutions"] = pareto_update.get("pareto_solutions")
+        cache_trip["objective_metrics"] = pareto_update.get("objective_metrics")
+        cache_trip["hypervolume"] = pareto_update.get("hypervolume")
+        cache_trip["days"] = new_days
+        cache_trip["updated_at"] = updated_at
+        save_fallback_trip(trip_id, cache_trip)
 
     ev = _record_replan_event(
         client=client,

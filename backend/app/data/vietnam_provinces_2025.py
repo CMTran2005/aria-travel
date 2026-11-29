@@ -1000,6 +1000,45 @@ def resolve_province(query: Optional[str]) -> Optional[Dict[str, Any]]:
     return None
 
 
+def get_city_query_variants(city: Optional[str]) -> List[str]:
+    """
+    Return deduplicated candidate `city` strings for Supabase `pois.city` queries
+    so both legacy v1 short names ('Hà Nội', 'Đà Nẵng', 'Huế', 'Hải Phòng', 'Cần Thơ')
+    and canonical 2025 names ('TP. Hà Nội', 'TP. Đà Nẵng', ...) match seamlessly.
+    """
+    if not city or not isinstance(city, str):
+        return []
+    raw = city.strip()
+    if not raw:
+        return []
+
+    variants: List[str] = []
+
+    def _add(val: Optional[str]) -> None:
+        if val:
+            cleaned = val.strip()
+            if cleaned and cleaned not in variants:
+                variants.append(cleaned)
+
+    resolved = resolve_province(raw)
+    if resolved:
+        prov = resolved["province"]
+        canonical = prov["name"]
+        short = prov["short_name"]
+        _add(canonical)
+        _add(short)
+        if canonical.startswith("TP. "):
+            _add(canonical[4:])
+        elif prov.get("type") == "city" and not short.startswith("TP. "):
+            _add(f"TP. {short}")
+    else:
+        _add(raw)
+        if raw.startswith("TP. "):
+            _add(raw[4:])
+
+    return variants
+
+
 def list_all_provinces() -> List[Dict[str, Any]]:
     """Return lightweight metadata list for all 34 provinces (API/UI friendly)."""
     return [

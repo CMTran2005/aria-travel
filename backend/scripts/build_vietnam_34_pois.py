@@ -6,7 +6,8 @@ Usage:
   python scripts/build_vietnam_34_pois.py                   # Build JSON dataset
   python scripts/build_vietnam_34_pois.py --verify          # Verify dataset integrity
   python scripts/build_vietnam_34_pois.py --enrich-osm      # Optional Overpass/OSM cross-check
-  python scripts/build_vietnam_34_pois.py --seed-supabase   # Upsert all 1,020 POIs to Supabase
+  python scripts/build_vietnam_34_pois.py --backup-existing backup_pois.json  # Backup existing Supabase pois table
+  python scripts/build_vietnam_34_pois.py --seed-supabase   # Upsert all 1,020 POIs to Supabase (guarded against legacy duplicates)
   python scripts/build_vietnam_34_pois.py --seed-supabase --with-embeddings
 """
 
@@ -330,14 +331,83 @@ def verify_dataset(path: Path = OUTPUT_JSON_PATH) -> bool:
     return True
 
 
-def seed_supabase(path: Path = OUTPUT_JSON_PATH, with_embeddings: bool = False) -> None:
+def backup_existing_pois(output_path: Path, client: Any = None) -> int:
+    """
+    Export all rows currently in Supabase `pois` (including hand-edited coordinates
+    decoded from WKB `location` into `latitude` & `longitude`) to a JSON backup file.
+    """
+    from app.core.geo import parse_wkb_point
+    from app.core.supabase import get_supabase_client
+
+    sb = client if client is not None else get_supabase_client()
+    if sb is None:
+        print("[BACKUP ABORT] Supabase credentials are not configured in backend/.env.")
+        sys.exit(1)
+
+    rows: List[Dict[str, Any]] = []
+    offset = 0
+    page_size = 1000
+    while True:
+        res = sb.table("pois").select("*").order("id").range(offset, offset + page_size - 1).execute()
+        batch = res.data or []
+        for row in batch:
+            rec = dict(row)
+            lat_lon = parse_wkb_point(rec.get("location")) if rec.get("location") else None
+            if lat_lon:
+                rec["latitude"], rec["longitude"] = lat_lon
+            rows.append(rec)
+        if len(batch) < page_size:
+            break
+        offset += page_size
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(output_path, "w", encoding="utf-8") as f:
+        json.dump(rows, f, ensure_ascii=False, indent=2)
+
+    print(f"[BACKUP DONE] Exported {len(rows)} existing POIs from Supabase -> {output_path}")
+    return len(rows)
+
+
+def count_legacy_pois_without_external_id(client: Any) -> int:
+    """Return the number of rows in Supabase `pois` whose `external_id` is NULL."""
+    res = client.table("pois").select("id", count="exact").is_("external_id", "null").limit(1).execute()
+    if getattr(res, "count", None) is not None:
+        return int(res.count)
+    return len(res.data or [])
+
+
+def seed_supabase(
+    path: Path = OUTPUT_JSON_PATH,
+    with_embeddings: bool = False,
+    client: Any = None,
+    exit_on_guard: bool = True,
+) -> bool:
     from app.core.config import settings
     from app.core.supabase import get_supabase_client
 
-    client = get_supabase_client()
-    if client is None:
+    sb = client if client is not None else get_supabase_client()
+    if sb is None:
         print("[SEED ABORT] Supabase credentials are not configured in backend/.env.")
-        sys.exit(1)
+        if exit_on_guard:
+            sys.exit(1)
+        return False
+
+    # Safety guard: prevent duplicating legacy v1 POIs (which have external_id IS NULL)
+    legacy_count = count_legacy_pois_without_external_id(sb)
+    if legacy_count > 0:
+        print(
+            "[SEED ABORT — DUPLICATE PROTECTION]\n"
+            f"  Detected {legacy_count} existing row(s) in Supabase `pois` with `external_id IS NULL`.\n"
+            "  Running `upsert(..., on_conflict='external_id')` would NOT replace those rows and would\n"
+            "  duplicate the table (~2,040 POIs), breaking existing IDs and hand-edited coordinates.\n"
+            "  Safe workflow:\n"
+            "    1. Export current table first:\n"
+            "       python scripts/build_vietnam_34_pois.py --backup-existing backup_pois.json\n"
+            "    2. Apply v2 migration & clean/migrate legacy rows deliberately before re-seeding."
+        )
+        if exit_on_guard:
+            sys.exit(1)
+        return False
 
     if not path.exists():
         print("[SEED] Dataset file missing — building first...")
@@ -395,20 +465,33 @@ def seed_supabase(path: Path = OUTPUT_JSON_PATH, with_embeddings: bool = False) 
                 rec["embedding"] = embeddings[start + offset]
             records.append(rec)
 
-        client.table("pois").upsert(records, on_conflict="external_id").execute()
+        sb.table("pois").upsert(records, on_conflict="external_id").execute()
         upserted += len(records)
         print(f"[SEED] Upserted {upserted}/{len(pois)} POIs...")
 
     print(f"[SEED DONE] Successfully upserted {upserted} POIs into Supabase.")
+    return True
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Build, verify, and seed Vietnam 34-province (1,020 POIs) dataset.")
     parser.add_argument("--verify", action="store_true", help="Verify dataset integrity and exit with status code.")
     parser.add_argument("--enrich-osm", action="store_true", help="Optionally cross-check coordinates via OSM Overpass.")
+    parser.add_argument(
+        "--backup-existing",
+        type=str,
+        default=None,
+        metavar="FILE_JSON",
+        help="Export all existing Supabase `pois` rows (with decoded lat/lon) to a JSON backup file.",
+    )
     parser.add_argument("--seed-supabase", action="store_true", help="Upsert dataset into Supabase `pois` table.")
     parser.add_argument("--with-embeddings", action="store_true", help="Generate 384-dim FastEmbed vectors when seeding.")
     args = parser.parse_args()
+
+    if args.backup_existing:
+        backup_existing_pois(Path(args.backup_existing))
+        if not args.verify and not args.enrich_osm and not args.seed_supabase:
+            sys.exit(0)
 
     if args.verify and not args.enrich_osm and not args.seed_supabase:
         if not OUTPUT_JSON_PATH.exists():

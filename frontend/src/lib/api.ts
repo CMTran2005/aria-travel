@@ -103,14 +103,24 @@ export async function fetchPOIs(city: string = "TP. Đà Nẵng", category?: str
   return res.json();
 }
 
-export async function updatePOILocation(poiId: number, latitude: number, longitude: number) {
+export async function updatePOILocation(
+  poiId: number,
+  latitude: number,
+  longitude: number,
+  options?: { dataSource?: "supabase" | "local"; expectedName?: string }
+) {
+  const payload: Record<string, unknown> = { latitude, longitude };
+  if (options?.dataSource) payload.data_source = options.dataSource;
+  if (options?.expectedName) payload.expected_name = options.expectedName;
+
   const res = await fetch(`${BACKEND_URL}/api/pois/${poiId}/location`, {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ latitude, longitude }),
+    body: JSON.stringify(payload),
   });
   if (!res.ok) {
-    throw new Error(`Failed to update location: ${res.statusText}`);
+    const errorData = await res.json().catch(() => ({}));
+    throw new Error(errorData.detail || `Không thể cập nhật tọa độ (${res.status}): ${res.statusText}`);
   }
   return res.json();
 }

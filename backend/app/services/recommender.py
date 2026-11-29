@@ -32,7 +32,7 @@ from pydantic import BaseModel, Field
 from app.core.config import settings
 from app.core.geo import parse_wkb_point
 from app.core.supabase import get_supabase_client
-from app.data.vietnam_provinces_2025 import normalize_place_text, resolve_province
+from app.data.vietnam_provinces_2025 import get_city_query_variants, normalize_place_text, resolve_province
 from app.services.embedding_service import EmbeddingService, get_embedding_service
 from app.services.fallback_store import (
     compute_preferences_from_interactions,
@@ -338,7 +338,7 @@ def get_user_preference_profile(user_id: Optional[str]) -> Dict[str, Any]:
     try:
         inter_res = (
             client.table("user_poi_interactions")
-            .select("poi_id, action, weight, created_at, pois(id, name, category, tags, price_tier, indoor_outdoor, city)")
+            .select("poi_id, action, weight, created_at, pois(*)")
             .eq("user_id", uid)
             .order("created_at", desc=True)
             .limit(200)
@@ -382,14 +382,23 @@ def _fetch_stage1_pois_from_db_or_local(
 ) -> List[Dict[str, Any]]:
     client = get_supabase_client()
     pois: List[Dict[str, Any]] = []
+    city_variants = get_city_query_variants(canonical_city)
 
-    if client is not None:
+    if client is not None and city_variants:
         try:
-            res = client.table("pois").select("*").eq("city", canonical_city).execute()
+            query = client.table("pois").select("*")
+            query = (
+                query.in_("city", city_variants)
+                if len(city_variants) > 1
+                else query.eq("city", city_variants[0])
+            )
+            res = query.execute()
             for row in res.data or []:
                 lat_lon = parse_wkb_point(row.get("location")) if row.get("location") else None
                 lat, lon = lat_lon if lat_lon else default_center
-                pois.append(enrich_poi_with_v2_metadata({**row, "latitude": lat, "longitude": lon}))
+                enriched = enrich_poi_with_v2_metadata({**row, "latitude": lat, "longitude": lon})
+                enriched["_data_source"] = "supabase"
+                pois.append(enriched)
         except Exception as exc:
             print(f"[Recommender] Supabase POI fetch failed for '{canonical_city}': {exc}")
 

@@ -46,6 +46,7 @@ _LOCAL_POIS_CACHE: Optional[List[Dict[str, Any]]] = None
 _LOCAL_POIS_BY_ID: Dict[int, Dict[str, Any]] = {}
 _LOCAL_POIS_BY_EXT_ID: Dict[str, Dict[str, Any]] = {}
 _LOCAL_POIS_BY_CITY_NAME: Dict[str, Dict[str, Any]] = {}
+_LOCAL_POIS_BY_CITY: Dict[str, List[Dict[str, Any]]] = {}
 
 
 def _load_persisted_trips() -> None:
@@ -67,7 +68,7 @@ _load_persisted_trips()
 
 def get_all_local_pois(force_reload: bool = False) -> List[Dict[str, Any]]:
     """Load and cache the standardized 1,020-POI Vietnam 34-province dataset."""
-    global _LOCAL_POIS_CACHE, _LOCAL_POIS_BY_ID, _LOCAL_POIS_BY_EXT_ID, _LOCAL_POIS_BY_CITY_NAME
+    global _LOCAL_POIS_CACHE, _LOCAL_POIS_BY_ID, _LOCAL_POIS_BY_EXT_ID, _LOCAL_POIS_BY_CITY_NAME, _LOCAL_POIS_BY_CITY
 
     if _LOCAL_POIS_CACHE is not None and not force_reload:
         return _LOCAL_POIS_CACHE
@@ -89,17 +90,22 @@ def get_all_local_pois(force_reload: bool = False) -> List[Dict[str, Any]]:
         for p in pois
         if p.get("external_id")
     }
-    _LOCAL_POIS_BY_CITY_NAME = {
-        f"{normalize_place_text(str(p.get('city') or ''))}|{normalize_place_text(str(p.get('name') or ''))}": p
-        for p in pois
-        if p.get("name")
-    }
+    _LOCAL_POIS_BY_CITY_NAME = {}
+    _LOCAL_POIS_BY_CITY = {}
+    for p in pois:
+        norm_city = normalize_place_text(str(p.get("city") or ""))
+        if norm_city:
+            _LOCAL_POIS_BY_CITY.setdefault(norm_city, []).append(p)
+        if p.get("name"):
+            key = f"{norm_city}|{normalize_place_text(str(p.get('name') or ''))}"
+            _LOCAL_POIS_BY_CITY_NAME[key] = p
     return _LOCAL_POIS_CACHE
 
 
 def get_local_poi_by_id(poi_id: int) -> Optional[Dict[str, Any]]:
     get_all_local_pois()
-    return _LOCAL_POIS_BY_ID.get(int(poi_id))
+    poi = _LOCAL_POIS_BY_ID.get(int(poi_id))
+    return {**poi, "_data_source": "local"} if poi else None
 
 
 _V2_ENRICH_FIELDS = (
@@ -110,53 +116,480 @@ _V2_ENRICH_FIELDS = (
     "price_tier",
     "description_vi",
     "opening_hours",
+    "tags",
 )
+
+_DAYS_OF_WEEK = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+
+
+def _make_daily_hours(open_str: str, close_str: str) -> Dict[str, List[str]]:
+    return {day: [open_str, close_str] for day in _DAYS_OF_WEEK}
+
+
+def _is_field_missing(poi: Dict[str, Any], field: str) -> bool:
+    val = poi.get(field)
+    if val is None:
+        return True
+    if field in ("tags", "best_time_slots"):
+        return not isinstance(val, list) or len(val) == 0
+    if field == "opening_hours":
+        return not isinstance(val, dict) or len(val) == 0
+    if field in ("indoor_outdoor", "sub_area", "description_vi"):
+        return not isinstance(val, str) or not val.strip()
+    return False
+
+
+def _match_catalog_poi(poi: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """
+    Find a matching POI in the standardized 1,020-POI v2 catalog using:
+      1. Exact `external_id`
+      2. Exact `(canonical_city, normalized_name)`
+      3. Fuzzy name match within the same canonical city
+      4. Same `id` only when normalized names also match
+    """
+    get_all_local_pois()
+
+    ext_id = str(poi.get("external_id") or "").strip().lower()
+    if ext_id and ext_id in _LOCAL_POIS_BY_EXT_ID:
+        return _LOCAL_POIS_BY_EXT_ID[ext_id]
+
+    raw_city = str(poi.get("city") or "").strip()
+    resolved = resolve_province(raw_city) if raw_city else None
+    canonical_city = resolved["city"] if resolved else raw_city
+    norm_city = normalize_place_text(canonical_city)
+    norm_name = normalize_place_text(str(poi.get("name") or ""))
+
+    if norm_name:
+        key = f"{norm_city}|{norm_name}"
+        exact = _LOCAL_POIS_BY_CITY_NAME.get(key)
+        if exact is not None:
+            return exact
+
+        # Fuzzy match within the same canonical city (handles names like "Hồ Hoàn Kiếm" vs "Hồ Hoàn Kiếm, Cầu Thê Húc & Đền Ngọc Sơn")
+        city_candidates = _LOCAL_POIS_BY_CITY.get(norm_city, [])
+        if city_candidates and len(norm_name) >= 4:
+            name_tokens = {t for t in norm_name.split() if len(t) >= 2}
+            best_cand: Optional[Dict[str, Any]] = None
+            best_score = 0.0
+            for cand in city_candidates:
+                cand_norm = normalize_place_text(str(cand.get("name") or ""))
+                if not cand_norm:
+                    continue
+                if len(norm_name) >= 5 and (
+                    re.search(rf"(^|\s){re.escape(norm_name)}(\s|$)", cand_norm)
+                    or re.search(rf"(^|\s){re.escape(cand_norm)}(\s|$)", norm_name)
+                ):
+                    shorter = min(len(norm_name), len(cand_norm))
+                    longer = max(len(norm_name), len(cand_norm))
+                    score = 0.75 + 0.25 * (shorter / max(1, longer))
+                    if score > best_score:
+                        best_score = score
+                        best_cand = cand
+                elif name_tokens:
+                    cand_tokens = {t for t in cand_norm.split() if len(t) >= 2}
+                    overlap = name_tokens & cand_tokens
+                    union = name_tokens | cand_tokens
+                    if len(overlap) >= 2 and union:
+                        jaccard = len(overlap) / len(union)
+                        if jaccard >= 0.6 and jaccard > best_score:
+                            best_score = jaccard
+                            best_cand = cand
+            if best_cand is not None:
+                return best_cand
+
+    if poi.get("id") is not None:
+        try:
+            cand = _LOCAL_POIS_BY_ID.get(int(poi["id"]))
+            if cand and (
+                not norm_name
+                or normalize_place_text(str(cand.get("name") or "")) == norm_name
+            ):
+                return cand
+        except (TypeError, ValueError):
+            pass
+
+    return None
+
+
+def _infer_v2_metadata_rules(poi: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Smart rule-based metadata inference for legacy v1 POIs (missing opening_hours,
+    indoor_outdoor, best_time_slots, is_meal_spot, tags, price_tier, sub_area, description_vi).
+    Uses Vietnamese-accent-aware checks where needed (e.g. 'phở' vs 'phố').
+    """
+    raw_name = str(poi.get("name") or "").strip()
+    raw_name_lower = raw_name.lower()
+    raw_addr = str(poi.get("address") or "").strip()
+    raw_city = str(poi.get("city") or "").strip()
+    cat = str(poi.get("category") or "").strip().lower()
+
+    norm_name = normalize_place_text(raw_name)
+    norm_addr = normalize_place_text(raw_addr)
+    combined = f"{norm_name} {norm_addr}".strip()
+
+    def _has_any(text: str, patterns: tuple[str, ...]) -> bool:
+        return any(p in text for p in patterns)
+
+    def _has_word(text: str, words: tuple[str, ...]) -> bool:
+        for w in words:
+            if re.search(rf"(^|\s){re.escape(w)}(\s|$)", text):
+                return True
+        return False
+
+    def _has_accent_word(text: str, words: tuple[str, ...]) -> bool:
+        for w in words:
+            if re.search(rf"(?<![0-9A-Za-zÀ-ỹ]){re.escape(w)}(?![0-9A-Za-zÀ-ỹ])", text):
+                return True
+        return False
+
+    # --- Detect venue archetype ---
+    is_night_market = _has_any(norm_name, ("cho dem", "night market"))
+    is_walking_street = _has_any(norm_name, ("pho di bo", "pho am thuc dem", "walking street"))
+    is_floating_market = _has_any(norm_name, ("cho noi", "floating market"))
+    is_nightlife = _has_word(norm_name, ("bar", "pub", "club", "lounge", "sky bar", "rooftop"))
+
+    is_cafe = (
+        cat in ("amenity=cafe", "cafe")
+        or _has_any(norm_name, ("cafe", "ca phe", "coffee", "tra sua", "tea house", "tiem tra", "roastery", "bakery"))
+        or "cà phê" in raw_name_lower
+    )
+
+    is_morning_food = any(
+        k in raw_name_lower
+        for k in ("phở", "bún", "bánh mì", "bánh cuốn", "xôi", "cháo", "hủ tiếu", "mì quảng", "cao lầu", "bánh canh")
+    )
+    is_meal_keyword = (
+        is_morning_food
+        or any(
+            k in raw_name_lower
+            for k in (
+                "quán ăn",
+                "nhà hàng",
+                "quán cơm",
+                "cơm tấm",
+                "cơm niêu",
+                "cơm gà",
+                "hải sản",
+                "bánh xèo",
+                "bánh khọt",
+                "lẩu",
+                "nướng",
+                "ẩm thực",
+                "đặc sản",
+                "buffet",
+                "bistro",
+                "seafood",
+                "restaurant",
+                "food court",
+                "quán ốc",
+                "nem nướng",
+                "gỏi cá",
+            )
+        )
+        or _has_any(norm_name, ("nha hang", "quan an", "hai san", "seafood", "restaurant", "bistro", "buffet"))
+    )
+    is_meal_spot = (
+        cat in ("amenity=restaurant", "restaurant", "fast_food", "food_court")
+        or (is_meal_keyword and not is_night_market and not is_cafe)
+    )
+
+    is_museum = _has_any(norm_name, ("bao tang", "museum", "trien lam", "gallery", "nha trung bay", "di tich nha tu", "nha tu"))
+    is_mall = _has_any(norm_name, ("trung tam thuong mai", "vincom", "aeon", "lotte", "mall", "plaza", "mega market", "sieu thi"))
+    is_religious_indoor = _has_word(norm_name, ("chua", "den", "nha tho", "dinh", "mieu", "tu vien", "thien vien", "thanh duong", "toa thanh", "van mieu", "hoi quan"))
+    is_indoor_cultural = (
+        is_museum
+        or is_mall
+        or is_religious_indoor
+        or _has_any(norm_name, ("nha hat", "nha co", "thuy cung", "aquarium", "spa", "onsen", "thu vien", "dinh doc lap", "hoang thanh"))
+    )
+
+    # Accent-aware beach/island detection (avoids false positives on Điện Biên, Trà Vinh, Vĩnh Nghiêm, Trần Hưng Đạo, Tam Đảo)
+    is_beach = (
+        _has_any(
+            raw_name_lower,
+            (
+                "bãi biển",
+                "bãi tắm",
+                "bãi sao",
+                "bãi dài",
+                "bãi trường",
+                "bãi xép",
+                "bãi khem",
+                "cù lao",
+                "bán đảo",
+                "quần đảo",
+                "mũi né",
+                "mũi điện",
+                "mũi cà mau",
+                "mũi đại lãnh",
+                "mũi kê gà",
+                "mũi nghinh phong",
+            ),
+        )
+        or _has_accent_word(raw_name_lower, ("biển", "vịnh", "ghềnh", "beach", "island"))
+        or (_has_accent_word(raw_name_lower, ("đảo",)) and "tam đảo" not in raw_name_lower)
+    )
+    is_park_or_lake = (
+        _has_accent_word(raw_name_lower, ("hồ", "cầu", "bến"))
+        or _has_word(norm_name, ("cong vien", "park", "quang truong"))
+        or _has_any(norm_name, ("cong vien", "quang truong", "pho co"))
+    )
+    # Accent-aware nature/outdoor detection (avoids false positives on nhà hàng, trung tâm, Hai Bà Trưng, Đồng Quang, Thạch Long, Long Đọi)
+    is_nature_outdoor = (
+        _has_any(
+            raw_name_lower,
+            (
+                "vườn quốc gia",
+                "hang động",
+                "thung lũng",
+                "cao nguyên",
+                "ruộng bậc thang",
+                "cánh đồng",
+                "thảo nguyên",
+                "khu bảo tồn",
+                "khu du lịch sinh thai",
+                "sinh thái",
+                "đồi chè",
+                "đồi cát",
+                "sân golf",
+                "cáp treo",
+                "làng chài",
+                "làng hoa",
+                "săn mây",
+                "rừng tràm",
+                "rừng ngập mặn",
+                "rừng thông",
+            ),
+        )
+        or _has_accent_word(raw_name_lower, ("đồi", "núi", "đèo", "hang", "động", "rừng", "vườn", "thác", "suối", "đầm"))
+    )
+
+    is_day_market = (
+        (cat in ("amenity=marketplace", "marketplace") or _has_accent_word(raw_name_lower, ("chợ", "market")))
+        and not is_night_market
+        and not is_floating_market
+    )
+
+    # --- 1. indoor_outdoor ---
+    if is_night_market or is_walking_street or is_floating_market:
+        indoor_outdoor = "outdoor"
+    elif is_cafe:
+        indoor_outdoor = "both" if _has_any(combined, ("san vuon", "rooftop", "view doi", "ngoai troi")) else "indoor"
+    elif is_meal_spot or is_nightlife or is_museum or is_mall:
+        indoor_outdoor = "indoor"
+    elif is_day_market:
+        indoor_outdoor = "both"
+    elif is_religious_indoor:
+        indoor_outdoor = "both" if (is_nature_outdoor or is_beach) else "indoor"
+    elif is_indoor_cultural:
+        indoor_outdoor = "indoor"
+    elif is_beach or is_nature_outdoor or is_park_or_lake:
+        indoor_outdoor = "outdoor"
+    elif cat in ("amenity=restaurant", "amenity=cafe", "restaurant", "cafe"):
+        indoor_outdoor = "indoor"
+    elif cat in ("amenity=marketplace", "marketplace"):
+        indoor_outdoor = "both"
+    elif cat == "leisure":
+        indoor_outdoor = "outdoor"
+    else:
+        indoor_outdoor = "both"
+
+    # --- 2. opening_hours & best_time_slots ---
+    if is_night_market:
+        opening_hours = _make_daily_hours("17:30", "22:30")
+        best_time_slots = ["evening"]
+    elif is_nightlife:
+        opening_hours = _make_daily_hours("17:00", "23:00")
+        best_time_slots = ["evening"]
+    elif is_walking_street:
+        opening_hours = _make_daily_hours("17:00", "22:30")
+        best_time_slots = ["evening"]
+    elif is_floating_market:
+        opening_hours = _make_daily_hours("05:00", "10:30")
+        best_time_slots = ["morning"]
+    elif is_cafe:
+        opening_hours = _make_daily_hours("07:00", "22:00")
+        best_time_slots = ["morning", "afternoon", "evening"]
+    elif is_meal_spot:
+        if is_morning_food:
+            opening_hours = _make_daily_hours("06:30", "21:00")
+            best_time_slots = ["morning", "noon", "evening"]
+        else:
+            opening_hours = _make_daily_hours("10:00", "21:30")
+            best_time_slots = ["noon", "evening"]
+    elif is_museum:
+        opening_hours = _make_daily_hours("07:30", "17:00")
+        best_time_slots = ["morning", "afternoon"]
+    elif is_mall:
+        opening_hours = _make_daily_hours("09:00", "22:00")
+        best_time_slots = ["afternoon", "evening"]
+    elif is_day_market:
+        opening_hours = _make_daily_hours("06:00", "18:30")
+        best_time_slots = ["morning", "afternoon"]
+    elif is_religious_indoor:
+        opening_hours = _make_daily_hours("06:00", "18:00")
+        best_time_slots = ["morning", "afternoon"]
+    elif is_beach:
+        opening_hours = _make_daily_hours("05:30", "18:30")
+        best_time_slots = ["morning", "afternoon"]
+    elif is_nature_outdoor:
+        opening_hours = _make_daily_hours("06:30", "17:30")
+        best_time_slots = ["morning", "afternoon"]
+    elif is_park_or_lake:
+        opening_hours = _make_daily_hours("06:00", "21:30")
+        best_time_slots = ["morning", "afternoon", "evening"]
+    else:
+        opening_hours = _make_daily_hours("07:30", "18:00")
+        best_time_slots = ["morning", "afternoon"]
+
+    # --- 3. tags ---
+    tags: List[str] = []
+
+    def _add_tag(t: str) -> None:
+        if t and t not in tags:
+            tags.append(t)
+
+    if is_night_market:
+        for t in ("night_market", "local_market", "street_food", "nightlife"):
+            _add_tag(t)
+    if is_floating_market:
+        for t in ("local_market", "culture", "river", "morning"):
+            _add_tag(t)
+    if is_day_market:
+        for t in ("local_market", "shopping", "street_food"):
+            _add_tag(t)
+    if is_walking_street or is_nightlife:
+        for t in ("nightlife", "walking", "entertainment"):
+            _add_tag(t)
+    if is_cafe:
+        for t in ("cafe_chill", "coffee", "relaxation"):
+            _add_tag(t)
+    if is_meal_spot:
+        for t in ("street_food", "culinary", "local_food"):
+            _add_tag(t)
+        if "hải sản" in raw_name_lower or "seafood" in norm_name:
+            _add_tag("seafood")
+    if is_museum:
+        for t in ("history", "museum", "culture", "indoor"):
+            _add_tag(t)
+    if is_religious_indoor:
+        for t in ("heritage", "culture", "spiritual", "architecture"):
+            _add_tag(t)
+    if is_mall:
+        for t in ("shopping", "entertainment", "indoor"):
+            _add_tag(t)
+    if is_beach and not (is_meal_spot or is_day_market or is_museum or is_mall):
+        for t in ("beach", "nature", "relaxation", "photography"):
+            _add_tag(t)
+    if is_nature_outdoor and not (is_meal_spot or is_day_market or is_museum or is_mall):
+        for t in ("nature", "outdoor", "scenic", "photography"):
+            _add_tag(t)
+    if is_park_or_lake and not (is_meal_spot or is_day_market or is_museum or is_mall):
+        for t in ("relaxation", "walking", "photography"):
+            _add_tag(t)
+    if _has_any(norm_name, ("lang nghe", "lang gom", "lang lua", "lang non", "thu cong")):
+        _add_tag("craft_villages")
+    if _has_any(norm_name, ("pho co", "di tich", "hoang thanh", "thanh co", "nha co", "lang tam")):
+        _add_tag("heritage")
+        _add_tag("history")
+
+    if len(tags) < 2:
+        if cat == "leisure":
+            for t in ("relaxation", "outdoor", "entertainment"):
+                _add_tag(t)
+        elif cat == "amenity=marketplace":
+            for t in ("local_market", "shopping"):
+                _add_tag(t)
+        elif cat == "amenity=restaurant":
+            for t in ("street_food", "culinary"):
+                _add_tag(t)
+        elif cat == "amenity=cafe":
+            for t in ("cafe_chill", "relaxation"):
+                _add_tag(t)
+        else:
+            for t in ("heritage", "sightseeing", "photography"):
+                _add_tag(t)
+
+    # --- 4. price_tier ---
+    try:
+        cost_usd = float(poi.get("avg_cost_usd") or 0.0)
+    except (TypeError, ValueError):
+        cost_usd = 0.0
+    if cost_usd <= 3.0:
+        price_tier = 1
+    elif cost_usd <= 12.0:
+        price_tier = 2
+    elif cost_usd <= 28.0:
+        price_tier = 3
+    else:
+        price_tier = 4
+
+    # --- 5. sub_area ---
+    resolved = resolve_province(raw_city) if raw_city else None
+    sub_area = ""
+    if resolved:
+        sub_map = resolved["province"].get("sub_areas", {})
+        for alias_k, canonical_sub in sub_map.items():
+            norm_ak = normalize_place_text(alias_k)
+            if norm_ak and len(norm_ak) >= 3 and norm_ak in combined:
+                sub_area = canonical_sub
+                break
+        if not sub_area:
+            sub_area = resolved["province"]["short_name"]
+    elif raw_city:
+        sub_area = raw_city
+
+    # --- 6. description_vi ---
+    loc_label = raw_addr or (resolved["city"] if resolved else raw_city) or "Việt Nam"
+    description_vi = f"{raw_name} — địa điểm nổi bật tại {loc_label}." if raw_name else ""
+
+    return {
+        "sub_area": sub_area or None,
+        "indoor_outdoor": indoor_outdoor,
+        "best_time_slots": best_time_slots,
+        "is_meal_spot": bool(is_meal_spot),
+        "price_tier": price_tier,
+        "description_vi": description_vi,
+        "opening_hours": opening_hours,
+        "tags": tags[:6],
+    }
 
 
 def enrich_poi_with_v2_metadata(poi: Dict[str, Any]) -> Dict[str, Any]:
     """
-    Backfill missing v2 metadata fields (`sub_area`, `indoor_outdoor`, `best_time_slots`,
-    `is_meal_spot`, `price_tier`, `description_vi`) from the standardized 1,020-POI
-    dataset when reading from a Supabase instance that hasn't applied the v2 migration yet.
-    Existing non-empty values on `poi` are always preserved.
+    Smart Catalog + Rule-Based enricher for POI metadata (`sub_area`, `indoor_outdoor`,
+    `best_time_slots`, `is_meal_spot`, `price_tier`, `description_vi`, `opening_hours`, `tags`).
+
+    1. Preserves all existing non-empty values on `poi`.
+    2. Prefers exact/fuzzy matches from the standardized 1,020-POI v2 catalog (resolving
+       short city names like 'Hà Nội' to canonical 'TP. Hà Nội').
+    3. Applies smart rule-based inference for any remaining missing fields so legacy
+       Supabase v1 POIs (with NULL opening_hours/tags/v2 columns) work 100% with
+       NSGA-II, Time Windows, Meal Slots, and Adaptive Replanner.
     """
     if not isinstance(poi, dict):
         return poi
 
-    needs_enrich = any(poi.get(f) is None for f in _V2_ENRICH_FIELDS)
-    if not needs_enrich:
-        return poi
-
-    get_all_local_pois()
-    match: Optional[Dict[str, Any]] = None
-
-    ext_id = str(poi.get("external_id") or "").strip().lower()
-    if ext_id and ext_id in _LOCAL_POIS_BY_EXT_ID:
-        match = _LOCAL_POIS_BY_EXT_ID[ext_id]
-
-    if match is None and poi.get("name"):
-        key = f"{normalize_place_text(str(poi.get('city') or ''))}|{normalize_place_text(str(poi.get('name') or ''))}"
-        match = _LOCAL_POIS_BY_CITY_NAME.get(key)
-
-    if match is None and poi.get("id") is not None:
-        try:
-            cand = _LOCAL_POIS_BY_ID.get(int(poi["id"]))
-            if cand and (
-                not poi.get("name")
-                or normalize_place_text(str(cand.get("name") or ""))
-                == normalize_place_text(str(poi.get("name") or ""))
-            ):
-                match = cand
-        except (TypeError, ValueError):
-            pass
-
-    if not match:
+    if not any(_is_field_missing(poi, f) for f in _V2_ENRICH_FIELDS):
         return poi
 
     enriched = dict(poi)
-    for field in _V2_ENRICH_FIELDS:
-        if enriched.get(field) is None and match.get(field) is not None:
-            enriched[field] = match[field]
+
+    # Step 1: Catalog exact/fuzzy backfill
+    match = _match_catalog_poi(enriched)
+    if match:
+        for field in _V2_ENRICH_FIELDS:
+            if _is_field_missing(enriched, field) and not _is_field_missing(match, field):
+                val = match[field]
+                enriched[field] = list(val) if isinstance(val, list) else (dict(val) if isinstance(val, dict) else val)
+
+    # Step 2: Rule-based fallback for any field still missing
+    if any(_is_field_missing(enriched, f) for f in _V2_ENRICH_FIELDS):
+        inferred = _infer_v2_metadata_rules(enriched)
+        for field in _V2_ENRICH_FIELDS:
+            if _is_field_missing(enriched, field) and inferred.get(field) is not None:
+                enriched[field] = inferred[field]
+
     return enriched
 
 
@@ -200,7 +633,7 @@ def get_curated_pois_for_city(
     """
     all_pois = get_all_local_pois()
     if not city or not city.strip():
-        return [dict(p) for p in all_pois]
+        return [{**p, "_data_source": "local"} for p in all_pois]
 
     resolved = resolve_province(city)
     target_city = resolved["city"] if resolved else city.strip()
@@ -213,14 +646,14 @@ def get_curated_pois_for_city(
     for p in all_pois:
         p_city_norm = normalize_place_text(p.get("city", ""))
         if p_city_norm == norm_city:
-            city_matches.append(dict(p))
+            city_matches.append({**p, "_data_source": "local"})
 
     if not city_matches:
         # Try direct sub_area match if caller passed a very specific local area
         raw_norm = normalize_place_text(city)
         for p in all_pois:
             if raw_norm and raw_norm in normalize_place_text(p.get("sub_area", "")):
-                city_matches.append(dict(p))
+                city_matches.append({**p, "_data_source": "local"})
 
     if not city_matches:
         return []

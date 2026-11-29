@@ -3,7 +3,7 @@
 import { useEffect, useState, useRef } from "react";
 import dynamic from "next/dynamic";
 import "leaflet/dist/leaflet.css";
-import { Star, Clock, Move, Check, Edit3, X } from "lucide-react";
+import { Star, Clock, Move, Check, Edit3, AlertCircle } from "lucide-react";
 import { getCategoryLabel, formatCostVi } from "@/lib/formatters";
 import { useAppSettings } from "@/context/AppSettingsContext";
 
@@ -43,13 +43,14 @@ export interface POI {
   avg_cost_usd?: number;
   avg_duration_minutes?: number;
   tags?: string[];
+  _data_source?: "supabase" | "local";
 }
 
 interface MapViewProps {
   pois: (POI & { visit_order?: number })[];
   selectedPOI?: POI | null;
   onSelectPOI?: (poi: POI) => void;
-  onUpdateCoordinates?: (poiId: number, lat: number, lng: number) => void;
+  onUpdateCoordinates?: (poiId: number, lat: number, lng: number) => void | Promise<void>;
   center?: [number, number];
   zoom?: number;
   routeGeometry?: [number, number][];
@@ -121,20 +122,40 @@ export default function MapView({
   const [leafletLib, setLeafletLib] = useState<any>(null);
 
   // Chế độ chỉnh sửa ghim vị trí (Kéo thả marker)
+  const canEditCoords = Boolean(onUpdateCoordinates);
   const [isEditMode, setIsEditMode] = useState<boolean>(false);
   const [editingPoiId, setEditingPoiId] = useState<number | null>(null);
   const [tempCoords, setTempCoords] = useState<{ lat: number; lng: number } | null>(null);
+  const [isSavingCoords, setIsSavingCoords] = useState<boolean>(false);
   const [saveSuccessNotice, setSaveSuccessNotice] = useState<string>("");
+  const [saveErrorNotice, setSaveErrorNotice] = useState<string>("");
 
   // Map lưu vị trí cục bộ của các marker đã bị kéo trong phiên làm việc
   const [movedMarkers, setMovedMarkers] = useState<Record<number, [number, number]>>({});
+  const successTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const errorTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const poiIdsSignature = pois.map((p) => p.id).join(",");
 
   useEffect(() => {
     setMounted(true);
     import("leaflet").then((L) => {
       setLeafletLib(L);
     });
+    return () => {
+      if (successTimerRef.current) clearTimeout(successTimerRef.current);
+      if (errorTimerRef.current) clearTimeout(errorTimerRef.current);
+    };
   }, []);
+
+  // Reset draft drag state whenever the displayed POI set changes (e.g. switching cities/filters)
+  useEffect(() => {
+    setMovedMarkers({});
+    setEditingPoiId(null);
+    setTempCoords(null);
+    setSaveErrorNotice("");
+    setSaveSuccessNotice("");
+  }, [poiIdsSignature]);
 
   const createIcon = (category: string, isSelected: boolean, visitOrder?: number) => {
     if (!leafletLib) return undefined;
@@ -163,54 +184,107 @@ export default function MapView({
 
   const activeZoom = selectedPOI ? 16 : zoom;
 
-  const handleSaveCoords = (poiId: number) => {
-    if (tempCoords && onUpdateCoordinates) {
-      onUpdateCoordinates(poiId, tempCoords.lat, tempCoords.lng);
-      setSaveSuccessNotice(`Đã lưu tọa độ mới: ${tempCoords.lat.toFixed(5)}, ${tempCoords.lng.toFixed(5)}`);
-      setTimeout(() => setSaveSuccessNotice(""), 3500);
+  const handleSaveCoords = async (poiId: number) => {
+    if (!tempCoords || !onUpdateCoordinates || isSavingCoords) return;
+
+    const targetLat = tempCoords.lat;
+    const targetLng = tempCoords.lng;
+    setIsSavingCoords(true);
+    setSaveErrorNotice("");
+    setSaveSuccessNotice("");
+
+    try {
+      await onUpdateCoordinates(poiId, targetLat, targetLng);
+      setMovedMarkers((prev) => ({
+        ...prev,
+        [poiId]: [targetLat, targetLng],
+      }));
+      setSaveSuccessNotice(`Đã lưu tọa độ mới: ${targetLat.toFixed(5)}, ${targetLng.toFixed(5)}`);
+      if (successTimerRef.current) clearTimeout(successTimerRef.current);
+      successTimerRef.current = setTimeout(() => setSaveSuccessNotice(""), 3500);
       setEditingPoiId(null);
       setTempCoords(null);
+    } catch (err) {
+      // Hoàn nguyên vị trí ghim về tọa độ đã lưu trước đó khi API báo lỗi
+      setMovedMarkers((prev) => {
+        const next = { ...prev };
+        delete next[poiId];
+        return next;
+      });
+      const origPoi = pois.find((p) => p.id === poiId);
+      if (origPoi && onSelectPOI) {
+        onSelectPOI(origPoi);
+      }
+      setEditingPoiId(null);
+      setTempCoords(null);
+      const errMsg =
+        err instanceof Error && err.message
+          ? err.message
+          : "Không thể lưu tọa độ mới. Vị trí ghim đã được hoàn nguyên.";
+      setSaveErrorNotice(errMsg);
+      if (errorTimerRef.current) clearTimeout(errorTimerRef.current);
+      errorTimerRef.current = setTimeout(() => setSaveErrorNotice(""), 5000);
+    } finally {
+      setIsSavingCoords(false);
     }
   };
 
   return (
     <div className="w-full h-full min-h-[450px] rounded-2xl overflow-hidden border border-slate-200 dark:border-slate-800 shadow-inner relative">
-      {/* Floating Toolbar: Nút Bật/Tắt chế độ Chỉnh sửa tọa độ */}
-      <div className="absolute top-3 right-3 z-[1000] flex items-center gap-2">
-        {saveSuccessNotice && (
-          <div className="bg-emerald-600 text-white text-xs font-bold px-3 py-1.5 rounded-xl shadow-lg flex items-center gap-1.5 animate-in fade-in duration-200">
-            <Check className="w-3.5 h-3.5" />
-            <span>{saveSuccessNotice}</span>
-          </div>
-        )}
-
-        <button
-          type="button"
-          onClick={() => {
-            setIsEditMode((prev) => !prev);
-            setEditingPoiId(null);
-            setTempCoords(null);
-          }}
-          className={`flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold shadow-md transition ${
-            isEditMode
-              ? "bg-amber-500 hover:bg-amber-600 text-white ring-2 ring-amber-300"
-              : "bg-white/95 dark:bg-slate-900/95 hover:bg-white text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700"
-          }`}
-          title="Bật tính năng kéo ghim để chỉnh sửa vị trí trên bản đồ"
-        >
-          {isEditMode ? (
-            <>
-              <Move className="w-3.5 h-3.5 animate-bounce" />
-              <span>Đang bật kéo ghim (Click để tắt)</span>
-            </>
-          ) : (
-            <>
-              <Edit3 className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
-              <span>Chỉnh sửa vị trí ghim</span>
-            </>
+      {/* Floating Toolbar: Chỉ hiển thị nút chỉnh sửa ghim khi caller truyền onUpdateCoordinates */}
+      {canEditCoords && (
+        <div className="absolute top-3 right-3 z-[1000] flex items-center gap-2 max-w-[calc(100%-1.5rem)]">
+          {saveSuccessNotice && (
+            <div className="bg-emerald-600 text-white text-xs font-bold px-3 py-1.5 rounded-xl shadow-lg flex items-center gap-1.5 animate-in fade-in duration-200">
+              <Check className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">{saveSuccessNotice}</span>
+            </div>
           )}
-        </button>
-      </div>
+
+          {saveErrorNotice && (
+            <div className="bg-rose-600 text-white text-xs font-bold px-3 py-1.5 rounded-xl shadow-lg flex items-center gap-1.5 animate-in fade-in duration-200">
+              <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">{saveErrorNotice}</span>
+            </div>
+          )}
+
+          <button
+            type="button"
+            onClick={() => {
+              const turningOff = isEditMode;
+              setIsEditMode(!turningOff);
+              if (turningOff) {
+                setMovedMarkers({});
+                if (editingPoiId !== null && onSelectPOI) {
+                  const savedPoi = pois.find((p) => p.id === editingPoiId);
+                  if (savedPoi) onSelectPOI(savedPoi);
+                }
+              }
+              setEditingPoiId(null);
+              setTempCoords(null);
+              setSaveErrorNotice("");
+            }}
+            className={`flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold shadow-md transition shrink-0 ${
+              isEditMode
+                ? "bg-amber-500 hover:bg-amber-600 text-white ring-2 ring-amber-300"
+                : "bg-white/95 dark:bg-slate-900/95 hover:bg-white text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700"
+            }`}
+            title="Bật tính năng kéo ghim để chỉnh sửa vị trí trên bản đồ"
+          >
+            {isEditMode ? (
+              <>
+                <Move className="w-3.5 h-3.5 animate-bounce" />
+                <span>Đang bật kéo ghim (Click để tắt)</span>
+              </>
+            ) : (
+              <>
+                <Edit3 className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+                <span>Chỉnh sửa vị trí ghim</span>
+              </>
+            )}
+          </button>
+        </div>
+      )}
 
       <MapContainer
         center={activeCenter}
@@ -259,15 +333,18 @@ export default function MapView({
             <Marker
               key={poi.id}
               position={currentPosition}
-              draggable={isEditMode}
+              draggable={canEditCoords && isEditMode && !isSavingCoords}
               icon={createIcon(poi.category, isSelected, poi.visit_order)}
               eventHandlers={{
                 click: () => {
                   onSelectPOI && onSelectPOI(poi);
-                  setEditingPoiId(poi.id);
-                  setTempCoords({ lat: currentPosition[0], lng: currentPosition[1] });
+                  if (canEditCoords && isEditMode) {
+                    setEditingPoiId(poi.id);
+                    setTempCoords({ lat: currentPosition[0], lng: currentPosition[1] });
+                  }
                 },
                 dragend: (e) => {
+                  if (!canEditCoords || !isEditMode) return;
                   const marker = e.target;
                   const position = marker.getLatLng();
                   setMovedMarkers((prev) => ({
@@ -303,7 +380,7 @@ export default function MapView({
                   </p>
 
                   {/* Thông tin tọa độ khi bật chỉnh sửa */}
-                  {isEditMode && tempCoords && editingPoiId === poi.id && (
+                  {canEditCoords && isEditMode && tempCoords && editingPoiId === poi.id && (
                     <div className="mt-2.5 p-2 bg-amber-50 rounded-lg border border-amber-200">
                       <div className="text-[11px] font-bold text-amber-800 flex items-center gap-1 mb-1">
                         <Move className="w-3 h-3 text-amber-600" />
@@ -314,11 +391,12 @@ export default function MapView({
                       </div>
                       <button
                         type="button"
-                        onClick={() => handleSaveCoords(poi.id)}
-                        className="w-full mt-2 py-1.5 px-3 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-md shadow-xs transition flex items-center justify-center gap-1"
+                        disabled={isSavingCoords}
+                        onClick={() => void handleSaveCoords(poi.id)}
+                        className="w-full mt-2 py-1.5 px-3 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 disabled:cursor-not-allowed text-white font-bold text-xs rounded-md shadow-xs transition flex items-center justify-center gap-1"
                       >
                         <Check className="w-3 h-3" />
-                        <span>Lưu tọa độ thực tế này</span>
+                        <span>{isSavingCoords ? "Đang lưu tọa độ..." : "Lưu tọa độ thực tế này"}</span>
                       </button>
                     </div>
                   )}

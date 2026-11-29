@@ -6,6 +6,7 @@ from pydantic import BaseModel, Field
 from app.core.supabase import get_supabase_client
 from app.core.geo import parse_wkb_point
 from app.data.vietnam_provinces_2025 import (
+    get_city_query_variants,
     list_all_provinces,
     normalize_place_text,
     resolve_province,
@@ -29,8 +30,16 @@ router = APIRouter(prefix="/pois", tags=["POIs"])
 
 
 class UpdateLocationRequest(BaseModel):
-    latitude: float
-    longitude: float
+    latitude: float = Field(..., ge=-90.0, le=90.0)
+    longitude: float = Field(..., ge=-180.0, le=180.0)
+    data_source: Optional[str] = Field(
+        None,
+        description="Origin of the POI being edited ('supabase' or 'local'). Local POIs are blocked from overwriting Supabase rows.",
+    )
+    expected_name: Optional[str] = Field(
+        None,
+        description="Optional POI name guard to prevent accidental coordinate overwrite when IDs drift.",
+    )
 
 
 class POIInteractionRequest(BaseModel):
@@ -131,17 +140,23 @@ def get_pois(
     resolved = resolve_province(city) if city else None
     canonical_city = resolved["city"] if resolved else (city.strip() if city else None)
     effective_sub_area = sub_area or (resolved.get("sub_area") if resolved else None)
+    city_variants = get_city_query_variants(city) if city else []
 
     client = get_supabase_client()
     if client is not None:
         try:
             query = client.table("pois").select("*")
-            if canonical_city:
-                query = query.eq("city", canonical_city)
+            if city_variants:
+                query = (
+                    query.in_("city", city_variants)
+                    if len(city_variants) > 1
+                    else query.eq("city", city_variants[0])
+                )
             if category:
                 query = query.eq("category", category)
 
-            res = query.order("id").limit(limit).execute()
+            fetch_limit = max(limit, 200) if (effective_sub_area and city_variants) else limit
+            res = query.order("id").limit(fetch_limit).execute()
             rows = res.data or []
             if rows:
                 default_lat = resolved["province"]["center_lat"] if resolved else 16.0544
@@ -150,12 +165,14 @@ def get_pois(
                 for row in rows:
                     lat_lon = parse_wkb_point(row.get("location"))
                     lat, lon = lat_lon if lat_lon else (default_lat, default_lon)
-                    pois.append(enrich_poi_with_v2_metadata({**row, "latitude": lat, "longitude": lon}))
+                    enriched = enrich_poi_with_v2_metadata({**row, "latitude": lat, "longitude": lon})
+                    enriched["_data_source"] = "supabase"
+                    pois.append(enriched)
 
                 if effective_sub_area:
                     norm_sub = normalize_place_text(effective_sub_area)
-                    sub_first = [p for p in pois if norm_sub in normalize_place_text(p.get("sub_area", ""))]
-                    others = [p for p in pois if norm_sub not in normalize_place_text(p.get("sub_area", ""))]
+                    sub_first = [p for p in pois if norm_sub in normalize_place_text(p.get("sub_area") or "")]
+                    others = [p for p in pois if norm_sub not in normalize_place_text(p.get("sub_area") or "")]
                     pois = sub_first + others
 
                 return {
@@ -163,6 +180,7 @@ def get_pois(
                     "count": len(pois[:limit]),
                     "resolved_city": canonical_city,
                     "resolved_sub_area": effective_sub_area,
+                    "data_source": "supabase",
                 }
         except Exception as exc:
             print(f"[POIs] Supabase query failed, falling back to local 1,020-POI dataset: {exc}")
@@ -173,12 +191,13 @@ def get_pois(
         cat_lower = category.strip().lower()
         local_pois = [p for p in local_pois if cat_lower in (p.get("category") or "").lower()]
 
-    sliced = local_pois[:limit]
+    sliced = [{**p, "_data_source": "local"} for p in local_pois[:limit]]
     return {
         "data": sliced,
         "count": len(sliced),
         "resolved_city": canonical_city,
         "resolved_sub_area": effective_sub_area,
+        "data_source": "local",
         "fallback": True,
     }
 
@@ -239,7 +258,7 @@ def create_poi_interaction(payload: POIInteractionRequest):
             try:
                 inter_res = (
                     client.table("user_poi_interactions")
-                    .select("poi_id, action, weight, created_at, pois(id, name, category, tags, price_tier, indoor_outdoor, city)")
+                    .select("poi_id, action, weight, created_at, pois(*)")
                     .eq("user_id", payload.user_id)
                     .order("created_at", desc=True)
                     .limit(200)
@@ -402,20 +421,63 @@ def get_hybrid_poi_recommendations(
 def update_poi_location(poi_id: int, payload: UpdateLocationRequest):
     """
     Update POI location coordinates directly from Map interaction.
+    Blocks accidental overwrites when POI originates from local fallback data
+    or when the target record doesn't exist / mismatches on Supabase.
     """
+    if payload.data_source is not None and payload.data_source.strip().lower() != "supabase":
+        raise HTTPException(
+            status_code=409,
+            detail="Không thể lưu tọa độ lên Supabase vì địa điểm đang đến từ dữ liệu cục bộ (local fallback).",
+        )
+
     client = get_supabase_client()
     if client is None:
         raise HTTPException(status_code=503, detail="Cơ sở dữ liệu Supabase chưa được cấu hình.")
+
     try:
+        existing_res = client.table("pois").select("*").eq("id", poi_id).limit(1).execute()
+        existing_rows = existing_res.data or []
+        if not existing_rows:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Không tìm thấy POI #{poi_id} trên Supabase để cập nhật tọa độ.",
+            )
+
+        existing_row = existing_rows[0]
+        if payload.expected_name:
+            norm_expected = normalize_place_text(payload.expected_name)
+            norm_actual = normalize_place_text(str(existing_row.get("name") or ""))
+            if norm_expected and norm_actual and norm_expected != norm_actual:
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"Xung đột ID cho POI #{poi_id}: bản ghi trên Supabase là "
+                        f"'{existing_row.get('name')}', không khớp với '{payload.expected_name}'."
+                    ),
+                )
+
         wkt_location = f"SRID=4326;POINT({payload.longitude} {payload.latitude})"
         res = client.table("pois").update({"location": wkt_location}).eq("id", poi_id).execute()
         if not res.data:
-            raise HTTPException(status_code=404, detail="POI not found")
+            raise HTTPException(status_code=404, detail=f"Không tìm thấy POI #{poi_id} trên Supabase.")
+
+        updated_row = res.data[0]
+        updated_poi = enrich_poi_with_v2_metadata(
+            {
+                **updated_row,
+                "latitude": payload.latitude,
+                "longitude": payload.longitude,
+                "_data_source": "supabase",
+            }
+        )
+        updated_poi["_data_source"] = "supabase"
+
         return {
             "status": "success",
             "message": f"Updated location for POI #{poi_id}",
             "latitude": payload.latitude,
             "longitude": payload.longitude,
+            "updated_poi": updated_poi,
         }
     except HTTPException:
         raise
