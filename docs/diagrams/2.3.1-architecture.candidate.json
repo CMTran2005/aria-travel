@@ -1,0 +1,34 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "Kiến trúc tổng thể hệ thống ARIA (Hình 2.3.1)",
+    "output": "aria-travel/docs/diagrams/2.3.1-architecture.html",
+    "quality_profile": "showcase"
+  },
+  "components": [
+    { "id": "user", "type": "external", "label": "Du khách", "sublabel": "Web Browser", "pos": [40, 260], "size": [130, 64] },
+    { "id": "frontend", "type": "frontend", "label": "Next.js 14", "sublabel": "React + Leaflet + Recharts", "pos": [240, 260], "size": [160, 64] },
+    { "id": "backend", "type": "backend", "label": "FastAPI", "sublabel": "NSGA-II + RAG + SSE", "pos": [480, 260], "size": [160, 64] },
+    { "id": "supabase", "type": "database", "label": "Supabase", "sublabel": "PostgreSQL + PostGIS + pgvector", "pos": [730, 140], "size": [180, 64] },
+    { "id": "fallback", "type": "database", "label": "Fallback JSON", "sublabel": "vietnam_34_provinces_pois.json", "pos": [730, 260], "size": [180, 64] },
+    { "id": "groq", "type": "cloud", "label": "Groq API", "sublabel": "LLM Inference (Copilot)", "pos": [480, 90], "size": [160, 60] },
+    { "id": "osrm", "type": "cloud", "label": "OSRM & Weather", "sublabel": "Routing + OpenWeatherMap", "pos": [480, 410], "size": [160, 60] }
+  ],
+  "boundaries": [
+    { "kind": "region", "label": "ARIA Cloud Architecture", "wraps": ["frontend", "backend", "supabase", "fallback"] }
+  ],
+  "connections": [
+    { "id": "u-fe", "from": "user", "to": "frontend", "label": "HTTPS", "variant": "emphasis" },
+    { "id": "fe-be", "from": "frontend", "to": "backend", "label": "REST API + SSE", "variant": "emphasis" },
+    { "id": "be-supa", "from": "backend", "to": "supabase", "label": "Primary Query", "variant": "default" },
+    { "id": "be-fb", "from": "backend", "to": "fallback", "label": "Auto Fallback", "variant": "dashed" },
+    { "id": "be-groq", "from": "backend", "to": "groq", "label": "Intent Extraction", "variant": "default", "fromSide": "top", "toSide": "bottom" },
+    { "id": "be-osrm", "from": "backend", "to": "osrm", "label": "Distance & Weather", "variant": "default", "fromSide": "bottom", "toSide": "top" }
+  ],
+  "cards": [
+    { "dot": "cyan", "title": "Frontend (Vercel)", "items": ["Next.js 14 App Router + TypeScript", "Mapbox/Leaflet & Recharts Benchmark"] },
+    { "dot": "emerald", "title": "Backend (Render)", "items": ["FastAPI + MO-TOPTW Hybrid NSGA-II", "FastEmbed RAG & SSE Replanner"] },
+    { "dot": "amber", "title": "Zero-Downtime Data", "items": ["Supabase PostGIS + pgvector (Primary)", "1,020 POIs Local JSON (Fallback)"] }
+  ]
+}

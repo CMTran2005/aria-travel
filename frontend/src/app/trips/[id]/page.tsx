@@ -807,7 +807,7 @@ export default function TripDetailPage() {
     return (
       <div className="min-h-screen bg-slate-50 flex flex-col items-center justify-center p-6 text-center">
         <div className="w-10 h-10 border-4 border-blue-600 border-t-transparent rounded-full animate-spin mb-4" />
-        <h2 className="text-lg font-bold text-slate-800">Đang tải lịch trình chi tiết...</h2>
+        <h2 className="text-lg font-bold text-slate-800">{t("Đang tải lịch trình chi tiết...", "Loading itinerary details...")}</h2>
         <p className="text-xs text-slate-500 mt-1">ARIA đang đồng bộ dữ liệu lộ trình và bản đồ.</p>
       </div>
     );

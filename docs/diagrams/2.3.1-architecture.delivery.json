@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "receiptId": "dd5436f9-cb41-4bcd-88dc-885070134800",
+  "status": "current",
+  "command": "deliver",
+  "type": "architecture",
+  "input": "D:\\Files\\aria-travel\\docs\\diagrams\\2.3.1-architecture.candidate.json",
+  "output": "D:\\Files\\aria-travel\\docs\\diagrams\\2.3.1-architecture.html",
+  "specification": {
+    "sha256": "bf07c718c398af7a14cede80f05e084fc6fe87f580120070cc60ae79f69ac5c0",
+    "bytes": 2600
+  },
+  "artifact": {
+    "sha256": "080f06396dab931f334db35fd3a0803992a2b1450af17a5aa7dc7a3283364db1",
+    "bytes": 840405
+  }
+}

@@ -1,0 +1,54 @@
+{
+  "schemaVersion": 1,
+  "ok": true,
+  "command": "finalize",
+  "status": "pass",
+  "type": "architecture",
+  "quality": "showcase",
+  "specification": {
+    "path": "D:\\Files\\aria-travel\\docs\\diagrams\\2.3.1-architecture.candidate.json",
+    "sha256": "bf07c718c398af7a14cede80f05e084fc6fe87f580120070cc60ae79f69ac5c0",
+    "bytes": 2600
+  },
+  "artifact": {
+    "path": "D:\\Files\\aria-travel\\docs\\diagrams\\2.3.1-architecture.html",
+    "sha256": "080f06396dab931f334db35fd3a0803992a2b1450af17a5aa7dc7a3283364db1",
+    "bytes": 840405
+  },
+  "gates": {
+    "validate": "pass",
+    "deliver": "pass",
+    "check": "pass",
+    "browser-check": "pass"
+  },
+  "diagnostics": [],
+  "diagnosticSummary": {
+    "total": 0,
+    "shown": 0,
+    "truncated": false
+  },
+  "evidence": {
+    "receipt": "D:\\Files\\aria-travel\\docs\\diagrams\\2.3.1-architecture.finalize.json",
+    "summaryReceipt": "D:\\Files\\aria-travel\\docs\\diagrams\\2.3.1-architecture.finalize-summary.json",
+    "browserCheckReceipt": "D:\\Files\\aria-travel\\docs\\diagrams\\2.3.1-architecture.browser-check.json"
+  },
+  "update": {
+    "status": "update_available",
+    "installedVersion": "3.2.0",
+    "availableVersion": "3.3.2",
+    "releaseNotes": "https://github.com/tt-a1i/archify/releases/tag/v3.3.2",
+    "severity": "normal",
+    "summary": "Includes archify-pr in default installs, adds offline in-page update notices with Agent prompts, speeds slow update checks, and polishes PR diagrams.",
+    "checkedAt": "2026-11-30T07:19:47.053Z",
+    "source": "network",
+    "noticeRequired": true,
+    "noticeText": "Archify update: 3.2.0 → 3.3.2. A newer release is available. Release notes: https://github.com/tt-a1i/archify/releases/tag/v3.3.2. Would you like me to update Archify?",
+    "eventKey": "archify@sha256:932d915f83fdbf44796cc6b20b085455a763491306e1b8dee92047e11dddc0ea"
+  },
+  "visualReview": "not-requested",
+  "durationMs": 3705,
+  "browserCheck": {
+    "requested": true,
+    "ran": true
+  }
+}

@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "receiptId": "068566a7-5479-4541-8abc-3508d4ca1751",
+  "status": "current",
+  "command": "deliver",
+  "type": "sequence",
+  "input": "D:\\Files\\aria-travel\\docs\\diagrams\\2.3.3-sequence.candidate.json",
+  "output": "D:\\Files\\aria-travel\\docs\\diagrams\\2.3.3-sequence.html",
+  "specification": {
+    "sha256": "2cecf16dbb39b2edf9fd2b796e1650160e70ca1a488711505c2f0e27361349a4",
+    "bytes": 2979
+  },
+  "artifact": {
+    "sha256": "34b9b1850f323b5029594f2342c6a9c281d2811188a06d88054c05ce398c9189",
+    "bytes": 839554
+  }
+}

@@ -559,7 +559,7 @@ export default function BenchmarkPage() {
                       <XAxis
                         type="number"
                         dataKey={scatterXAxis}
-                        name={scatterXAxis === "distance_km" ? "Quãng đường (km)" : "Chi phí (USD)"}
+                        name={scatterXAxis === "distance_km" ? t("Quãng đường (km)", "Distance (km)") : t("Chi phí (USD)", "Cost (USD)")}
                         unit={scatterXAxis === "distance_km" ? " km" : " $"}
                         tick={{ fontSize: 11 }}
                       />
@@ -584,7 +584,7 @@ export default function BenchmarkPage() {
                               </div>
                               <div>Utility + Diversity: <strong>{pt.utility_diversity}</strong></div>
                               <div>Quãng đường: <strong>{pt.distance_km} km</strong></div>
-                              <div>Chi phí: <strong>${pt.cost_usd}</strong> ({formatMoney(pt.cost_usd * 25000)})</div>
+                              <div>{t("Chi phí", "Cost")}: <strong>${pt.cost_usd}</strong> ({formatMoney(pt.cost_usd * 25000)})</div>
                               <div>Rủi ro thời tiết: <strong>{pt.weather_risk}</strong> • {pt.total_pois} POIs</div>
                             </div>
                           );

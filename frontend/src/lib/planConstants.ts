@@ -40,7 +40,7 @@ export function normalizeVietnamese(text: string): string {
 export const REGIONS_DATA: RegionData[] = [
   {
     id: "mien-bac",
-    name: "Miền Bắc (15 tỉnh/TP)",
+    name: "Miền Bắc",
     scope: "domestic",
     cities: [
       {
@@ -197,7 +197,7 @@ export const REGIONS_DATA: RegionData[] = [
   },
   {
     id: "mien-trung",
-    name: "Miền Trung & Tây Nguyên (11 tỉnh/TP)",
+    name: "Miền Trung & Tây Nguyên",
     scope: "domestic",
     cities: [
       {
@@ -314,7 +314,7 @@ export const REGIONS_DATA: RegionData[] = [
   },
   {
     id: "mien-nam",
-    name: "Miền Nam (8 tỉnh/TP)",
+    name: "Miền Nam",
     scope: "domestic",
     cities: [
       {

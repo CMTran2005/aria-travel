@@ -1,0 +1,46 @@
+{
+  "schema_version": 1,
+  "diagram_type": "sequence",
+  "meta": {
+    "title": "Luồng lập lịch trình AI & Tái lập thời gian thực (Hình 2.3.3)",
+    "output": "aria-travel/docs/diagrams/2.3.3-sequence.html",
+    "viewBox": [1080, 660],
+    "column_fit": "spread",
+    "animation": "trace",
+    "quality_profile": "showcase"
+  },
+  "participants": [
+    { "id": "user", "type": "external", "label": "Du khách", "sublabel": "Browser" },
+    { "id": "fe", "type": "frontend", "label": "Next.js 14", "sublabel": "Wizard /plan" },
+    { "id": "api", "type": "backend", "label": "FastAPI", "sublabel": "Orchestrator" },
+    { "id": "rag", "type": "database", "label": "RAG / pgvector", "sublabel": "FastEmbed" },
+    { "id": "osrm", "type": "cloud", "label": "OSRM", "sublabel": "Distance Matrix" },
+    { "id": "nsga", "type": "backend", "label": "Hybrid NSGA-II", "sublabel": "MO-TOPTW" },
+    { "id": "sse", "type": "messagebus", "label": "SSE Replanner", "sublabel": "Weather Events" }
+  ],
+  "segments": [
+    { "from": 150, "to": 265, "label": "1. Yêu cầu & Ý định" },
+    { "from": 275, "to": 415, "label": "2. Truy xuất & Tối ưu" },
+    { "from": 425, "to": 540, "label": "3. Kết quả & Tái lập SSE" }
+  ],
+  "messages": [
+    { "id": "m1", "from": "user", "to": "fe", "y": 165, "label": "Nhập yêu cầu / Form", "variant": "default" },
+    { "id": "m2", "from": "fe", "to": "api", "y": 195, "label": "POST /api/trips/optimize", "variant": "emphasis" },
+    { "id": "m3", "from": "api", "to": "rag", "y": 230, "label": "Tìm kiếm ngữ nghĩa POIs", "variant": "default" },
+    { "id": "m4", "from": "rag", "to": "api", "y": 260, "label": "Top POIs ứng viên", "variant": "return" },
+    { "id": "m5", "from": "api", "to": "osrm", "y": 295, "label": "Tính ma trận khoảng cách", "variant": "default" },
+    { "id": "m6", "from": "osrm", "to": "api", "y": 325, "label": "Duration & Distance Matrix", "variant": "return" },
+    { "id": "m7", "from": "api", "to": "nsga", "y": 360, "label": "Tối ưu đa mục tiêu", "variant": "emphasis" },
+    { "id": "m8", "from": "nsga", "to": "api", "y": 395, "label": "Tập nghiệm Pareto tối ưu", "variant": "return" },
+    { "id": "m9", "from": "api", "to": "fe", "y": 440, "label": "200 OK (Lịch trình đa ngày)", "variant": "return" },
+    { "id": "m10", "from": "fe", "to": "user", "y": 470, "label": "Hiển thị Map & Timeline", "variant": "return" },
+    { "id": "m11", "from": "sse", "to": "fe", "y": 515, "label": "SSE: Đề xuất thay thế khi mưa", "variant": "dashed" }
+  ],
+  "activations": [
+    { "participant": "fe", "from": 165, "to": 525, "type": "frontend" },
+    { "participant": "api", "from": 195, "to": 445, "type": "backend" },
+    { "participant": "rag", "from": 230, "to": 265, "type": "database" },
+    { "participant": "osrm", "from": 295, "to": 330, "type": "cloud" },
+    { "participant": "nsga", "from": 360, "to": 400, "type": "backend" }
+  ]
+}

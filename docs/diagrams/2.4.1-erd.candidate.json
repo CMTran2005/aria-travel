@@ -1,0 +1,147 @@
+{
+  "schema_version": 1,
+  "diagram_type": "erd",
+  "meta": {
+    "title": "Mô hình thực thể kết hợp ERD — Supabase ARIA (Hình 2.4.1)",
+    "locale": "en",
+    "output": "aria-travel/docs/diagrams/2.4.1-erd.html",
+    "quality_profile": "standard"
+  },
+  "layout": {
+    "mode": "grid",
+    "gapY": 38,
+    "gapX": 72
+  },
+  "entities": [
+    {
+      "id": "profiles",
+      "label": "profiles",
+      "tag": "Users",
+      "row": 0,
+      "col": 0,
+      "attributes": [
+        { "name": "id", "type": "uuid", "key": "pk" },
+        { "name": "full_name", "type": "text" },
+        { "name": "avatar_url", "type": "text" },
+        { "name": "preferences", "type": "jsonb" }
+      ]
+    },
+    {
+      "id": "user_poi_interactions",
+      "label": "user_poi_interactions",
+      "tag": "Users",
+      "row": 1,
+      "col": 0,
+      "attributes": [
+        { "name": "id", "type": "bigint", "key": "pk" },
+        { "name": "user_id", "type": "uuid", "key": "fk", "references": "profiles.id" },
+        { "name": "poi_id", "type": "bigint", "key": "fk", "references": "pois.id" },
+        { "name": "interaction_type", "type": "text" },
+        { "name": "weight", "type": "float8" }
+      ]
+    },
+    {
+      "id": "trips",
+      "label": "trips",
+      "tag": "Itinerary",
+      "row": 0,
+      "col": 1,
+      "attributes": [
+        { "name": "id", "type": "uuid", "key": "pk" },
+        { "name": "user_id", "type": "uuid", "key": "fk", "references": "profiles.id" },
+        { "name": "title", "type": "text" },
+        { "name": "destination_city", "type": "text" },
+        { "name": "num_days", "type": "int4" },
+        { "name": "budget_usd", "type": "float8" },
+        { "name": "pace", "type": "text" },
+        { "name": "share_token", "type": "text" }
+      ]
+    },
+    {
+      "id": "itinerary_days",
+      "label": "itinerary_days",
+      "tag": "Itinerary",
+      "row": 1,
+      "col": 1,
+      "attributes": [
+        { "name": "id", "type": "uuid", "key": "pk" },
+        { "name": "trip_id", "type": "uuid", "key": "fk", "references": "trips.id" },
+        { "name": "day_number", "type": "int4" },
+        { "name": "date", "type": "date" },
+        { "name": "weather_summary", "type": "jsonb" }
+      ]
+    },
+    {
+      "id": "itinerary_items",
+      "label": "itinerary_items",
+      "tag": "Itinerary",
+      "row": 2,
+      "col": 1,
+      "attributes": [
+        { "name": "id", "type": "uuid", "key": "pk" },
+        { "name": "day_id", "type": "uuid", "key": "fk", "references": "itinerary_days.id" },
+        { "name": "poi_id", "type": "bigint", "key": "fk", "references": "pois.id" },
+        { "name": "visit_order", "type": "int4" },
+        { "name": "arrival_time", "type": "time" },
+        { "name": "departure_time", "type": "time" }
+      ]
+    },
+    {
+      "id": "pois",
+      "label": "pois",
+      "tag": "Catalog",
+      "row": 0,
+      "col": 2,
+      "width": 256,
+      "attributes": [
+        { "name": "id", "type": "bigint", "key": "pk" },
+        { "name": "name", "type": "text" },
+        { "name": "city", "type": "text" },
+        { "name": "category", "type": "text" },
+        { "name": "location", "type": "geography(Point,4326)" },
+        { "name": "rating", "type": "float8" },
+        { "name": "avg_cost_usd", "type": "float8" },
+        { "name": "embedding", "type": "vector(384)" }
+      ]
+    },
+    {
+      "id": "replanning_events",
+      "label": "replanning_events",
+      "tag": "AI & Events",
+      "row": 0,
+      "col": 3,
+      "attributes": [
+        { "name": "id", "type": "uuid", "key": "pk" },
+        { "name": "trip_id", "type": "uuid", "key": "fk", "references": "trips.id" },
+        { "name": "affected_poi_id", "type": "bigint", "key": "fk", "references": "pois.id" },
+        { "name": "replacement_poi_id", "type": "bigint", "key": "fk", "references": "pois.id" },
+        { "name": "event_type", "type": "text" },
+        { "name": "reason", "type": "text" }
+      ]
+    },
+    {
+      "id": "copilot_messages",
+      "label": "copilot_messages",
+      "tag": "AI & Events",
+      "row": 1,
+      "col": 3,
+      "attributes": [
+        { "name": "id", "type": "uuid", "key": "pk" },
+        { "name": "trip_id", "type": "uuid", "key": "fk", "references": "trips.id" },
+        { "name": "role", "type": "text" },
+        { "name": "content", "type": "text" },
+        { "name": "extracted_intent", "type": "jsonb" }
+      ]
+    }
+  ],
+  "relationships": [
+    { "from": "profiles", "to": "trips", "fromCardinality": "one", "toCardinality": "many", "label": "owns" },
+    { "from": "profiles", "to": "user_poi_interactions", "fromCardinality": "one", "toCardinality": "many", "label": "logs" },
+    { "from": "pois", "to": "user_poi_interactions", "fromCardinality": "one", "toCardinality": "many", "label": "target" },
+    { "from": "trips", "to": "itinerary_days", "fromCardinality": "one", "toCardinality": "many", "label": "has", "labelDy": 24 },
+    { "from": "itinerary_days", "to": "itinerary_items", "fromCardinality": "one", "toCardinality": "many", "label": "contains" },
+    { "from": "pois", "to": "itinerary_items", "fromCardinality": "one", "toCardinality": "many", "label": "scheduled" },
+    { "from": "trips", "to": "replanning_events", "fromCardinality": "one", "toCardinality": "many", "label": "triggers" },
+    { "from": "trips", "to": "copilot_messages", "fromCardinality": "one", "toCardinality": "many", "label": "context" }
+  ]
+}

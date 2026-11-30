@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "receiptId": "3db1711c-a5f6-4d34-aaa2-d09966eb10a0",
+  "status": "current",
+  "command": "deliver",
+  "type": "erd",
+  "input": "D:\\Files\\aria-travel\\docs\\diagrams\\2.4.1-erd.candidate.json",
+  "output": "D:\\Files\\aria-travel\\docs\\diagrams\\2.4.1-erd.html",
+  "specification": {
+    "sha256": "255c643abb6cb979c9e016f5c02c84438f0f93ea5b60a49337de56f6d5328937",
+    "bytes": 5468
+  },
+  "artifact": {
+    "sha256": "2d827cc5e7372dd7c663806df91f9f086be028bce426bbbc5533c501eadb9a28",
+    "bytes": 870839
+  }
+}

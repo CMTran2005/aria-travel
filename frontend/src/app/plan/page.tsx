@@ -59,7 +59,7 @@ const QUICK_ALIAS_CHIPS: { label: string; provinceName: string; subArea?: string
 ];
 
 export default function PlanPage() {
-  const { t, lang, currency } = useAppSettings();
+  const { t, lang, currency, formatMoney } = useAppSettings();
   const { success, error: toastError } = useToast();
   const [inputMode, setInputMode] = useState<"builder" | "freetext">("builder");
 
@@ -903,7 +903,10 @@ export default function PlanPage() {
                       required={inputMode === "freetext"}
                       value={freeTextPrompt}
                       onChange={(e) => setFreeTextPrompt(e.target.value)}
-                      placeholder="Ví dụ: Tôi muốn đi Đà Lạt 3 ngày với ngân sách tầm 6 triệu VND, thích ẩm thực đường phố, chụp ảnh ở quán cafe đẹp, đi cùng người yêu..."
+                      placeholder={t(
+                        "Ví dụ: Tôi muốn đi Đà Lạt 3 ngày với ngân sách tầm 6 triệu VND, thích ẩm thực đường phố, chụp ảnh ở quán cafe đẹp, đi cùng người yêu...",
+                        "Example: I want a 3-day trip to Da Lat with a budget around \$250, interested in street food, scenic cafes, and romantic spots..."
+                      )}
                       className="w-full p-4 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-600 text-sm text-slate-800 dark:text-slate-200 placeholder:text-slate-400 dark:placeholder:text-slate-500"
                     />
                     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700/80">
@@ -1026,7 +1029,7 @@ export default function PlanPage() {
                   </span>
                   <p className="text-sm font-bold text-slate-900 dark:text-slate-100 mt-0.5 truncate">
                     {inputMode === "freetext" && result.intent?.budget_usd
-                      ? formatVnd(Math.round(Number(result.intent.budget_usd) * 25000))
+                      ? formatMoney(Math.round(Number(result.intent.budget_usd) * 25000))
                       : budgetDisplayText}
                   </p>
                 </div>
